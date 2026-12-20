@@ -1,4 +1,8 @@
-//! EasyLink 的设备发现和文件接收预览。解析不授予任何信任，也不会自动接收文件。
+//! EasyLink 局域网发现与 LocalSend v2 HTTPS 文件收发。接收须逐次确认。
+mod bridge;
+pub mod receiver;
+mod scan;
+pub mod sender;
 use localsend::model::discovery::{DeviceType, MulticastMessageV2, ProtocolType};
 use localsend::model::transfer::FileDto;
 use localsend::serde_json;

@@ -1,14 +1,20 @@
 # EasyLink-Core
 
-EasyLink（易连）的 Rust 通信核心。当前版本验证能否在独立于 Flutter 的工程中复用 LocalSend 的设备发现与文件模型。
+[EasyLink](https://github.com/EasyLinkLabs/EasyLink) 的 Rust 通信核心，复用 LocalSend v2 的设备通告、HTTPS 客户端和服务端。当前为早期开发版本，仅建议在可信局域网测试。
 
-| 已实现 | 验证范围 |
+| 模块 | 当前行为 |
 | --- | --- |
-| 附近设备 | 监听 LocalSend v2 组播通告，预览声明使用 HTTPS 的设备并按指纹去重。支持 IPv4 与 IPv6 作用域。 |
-| 接收前检查 | 将 `prepare-upload` 请求中的 `files` 转为确认清单，检查文件 ID、跨平台文件名、总大小和剩余空间。同名文件按 ID 区分。 |
-| 本地读取测试 | 通过上游 `FileContent` 流式读出真实文件，逐字节核对内容，并验证无法打开文件时返回错误。 |
+| [发现](src/scan.rs) | 被动监听组播 8 秒，按证书指纹去重。接收端开启后周期性通告。 |
+| [发送](src/sender.rs) | 只向用户选择并核对指纹的接收端请求传输。先计算 SHA-256，再从同一打开的文件句柄分块读取，逐个发送对方批准的文件。 |
+| [接收](src/receiver.rs) | 每个会话生成临时证书。用户明确批准后写入临时文件，核对长度及对方提供的 SHA-256，完成后独占保存。同名文件使用序号保留两份。 |
+| [Flutter 接口](src/bridge.rs) | C ABI v1 使用后台工作线程及 JSON 事件，文件内容留在 Rust。客户端和动态库需要配套构建。 |
 
-尚未实现主动注册、对端身份校验、HTTPS 收发、落盘及 Flutter 桥接。设备通告只用于展示，不能作为自动接收依据。首版预检只支持单层文件名。
+## 限制与信任边界
+
+- 仅在用户打开接收时监听。接收服务会在本机网络接口上开放临时端口。设备名称不代表身份，必须在发送前核对接收设备显示的指纹。临时证书在重新开启接收时更新。
+- 仅支持单层普通文件，每次至多 512 个。接收端要求客户端证书，不支持 PIN、文件夹或断点续传。关闭会话不会回滚已经保存的文件。
+- 接收确认、等待下一文件及接收数据块的空闲超时为 120 秒。预检接口可以按调用方提供的剩余空间检查清单，原生接收流程仍可能遇到空间不足。需要在实机继续检查磁盘写满与后台恢复。
+- 上游依赖复用不等于所有版本 LocalSend 互操作性已验证。暂未完成与原版产品的跨设备兼容性测试。
 
 ## 本地运行
 
@@ -17,10 +23,11 @@ EasyLink（易连）的 Rust 通信核心。当前版本验证能否在独立于
 ```sh
 sh prepare.sh
 cargo fetch --locked
+cargo build --locked --offline
 cargo test --locked --offline
 ```
 
-准备脚本只检出所需的 LocalSend 核心目录及根文件，不初始化上游 Flutter 子模块。依赖缓存完成后，最后一条命令可重复离线运行，无需手机或局域网。上游关闭 WebRTC 等功能时可能报告未使用代码警告。
+准备脚本只检出所需的 LocalSend 核心目录及根文件，不初始化上游 Flutter 子模块。依赖缓存完成后，最后一条命令可重复离线运行，无需手机或局域网。HTTPS 测试会在本机启动临时接收端并发送局域网组播，请在可信网络运行。上游关闭 WebRTC 等功能时可能报告未使用代码警告。
 
 ### 观察附近设备
 
@@ -32,6 +39,6 @@ cargo run --locked --offline --example nearby
 
 ## 上游版本与许可
 
-- [LocalSend packages/core](https://github.com/localsend/localsend/tree/c9c3e3fc01fbf96a835838b067a30f51787344bc/packages/core) 的 crate 版本为 0.1.0，目前只启用 `multicast` 功能。上游提交固定在 [prepare.sh](prepare.sh)，其余 Rust 依赖由 [Cargo.lock](Cargo.lock) 锁定。
+- [LocalSend packages/core](https://github.com/localsend/localsend/tree/c9c3e3fc01fbf96a835838b067a30f51787344bc/packages/core) 的 crate 版本为 0.1.0，启用 `discovery` 功能，包含组播与 HTTPS。上游提交固定在 [prepare.sh](prepare.sh)，其余 Rust 依赖由 [Cargo.lock](Cargo.lock) 锁定。
 - 更新依赖时先审查上游变化，在干净的 `.upstream` 目录上重新运行准备脚本，核对锁文件和离线测试结果。勿提交 `.upstream` 或 `target`。
 - 本项目按 [Apache License 2.0](LICENSE) 发布。LocalSend 由 LocalSend 项目贡献者维护，遵循[上游许可](https://github.com/localsend/localsend/blob/c9c3e3fc01fbf96a835838b067a30f51787344bc/LICENSE)。本仓库通过路径依赖引用上游，未复制上游源文件。

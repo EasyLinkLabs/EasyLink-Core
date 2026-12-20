@@ -1,0 +1,269 @@
+//! Outgoing LocalSend v2 transfers. The fingerprint must belong to the peer
+//! the user selected. Discovery alone does not authenticate its owner.
+use crate::Peer;
+use anyhow::{anyhow, ensure, Context, Result};
+use bytes::Bytes;
+use futures_util::{stream, Stream, TryStreamExt};
+use localsend::crypto::cert;
+use localsend::http::client::{ClientError, LsHttpClientV2};
+use localsend::http::dto_v2::{PrepareUploadRequestDtoV2, RegisterDtoV2};
+use localsend::model::discovery::{DeviceType, ProtocolType::Https, PROTOCOL_VERSION_V2};
+use localsend::model::transfer::FileDto;
+use localsend::reqwest::Body;
+use localsend::util::filename::{self, Rules};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{io, net::SocketAddr, path::PathBuf, time::Duration};
+use tokio::fs::File;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+// Use a bounded stream for both passes. An early EOF must fail the upload,
+// and data appended after the offer must not be included.
+fn chunks<R: AsyncRead + Unpin>(reader: R, size: u64) -> impl Stream<Item = io::Result<Bytes>> {
+    stream::try_unfold((reader, size), |(mut reader, left)| async move {
+        if left == 0 {
+            return Ok(None);
+        }
+        let n = left.min(256 * 1024);
+        let mut data = vec![0; n as usize];
+        reader.read_exact(&mut data).await?;
+        Ok(Some((Bytes::from(data), (reader, left - n))))
+    })
+}
+
+// Retain the open handle across the receiver's decision rather than reopening
+// a potentially replaced file by path. Only the basename enters the DTO.
+async fn open_selection(path: PathBuf) -> Result<(FileDto, File)> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("文件名无效")?;
+    ensure!(
+        !name.starts_with(".easylink-part-") && filename::is_valid(name, Rules::Universal),
+        "文件名不适用于其他系统，请重命名后再试"
+    );
+    ensure!(
+        tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|_| anyhow!("无法访问所选文件"))?
+            .is_file(),
+        "只支持普通文件，请勿选择文件夹或链接"
+    );
+    let mut file = File::open(&path)
+        .await
+        .map_err(|_| anyhow!("无法打开所选文件，请检查读取权限"))?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|_| anyhow!("无法读取文件信息"))?;
+    ensure!(meta.is_file(), "只支持普通文件");
+    let size = meta.len();
+    let digest = chunks(&mut file, size)
+        .try_fold(Sha256::new(), |mut h, data| async move {
+            h.update(data);
+            Ok(h)
+        })
+        .await
+        .map_err(|_| anyhow!("文件读取失败或已更改，请重新选择"))?;
+    file.rewind()
+        .await
+        .map_err(|_| anyhow!("无法重新读取所选文件"))?;
+    let dto = FileDto {
+        id: Uuid::new_v4().to_string(),
+        file_name: filename::normalize(name),
+        size,
+        file_type: "application/octet-stream".to_owned(),
+        sha256: Some(
+            digest
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        ),
+        metadata: None,
+        preview: None,
+    };
+    Ok((dto, file))
+}
+
+// Do not propagate a reqwest URL (which includes a file token), a local
+// filesystem error or untrusted text supplied by the receiver.
+fn public_error(err: ClientError) -> anyhow::Error {
+    if let ClientError::StatusCode(status) = err {
+        match status.status {
+            401 => anyhow!("对方要求输入 PIN，当前版本暂不支持"),
+            403 => anyhow!("对方已拒绝或终止本次传输"),
+            409 => anyhow!("对方正在接收其他文件，请稍后重试"),
+            422 => anyhow!("文件校验失败，请重新选择并发送"),
+            429 => anyhow!("请求过于频繁，请稍后重试"),
+            code => anyhow!("对方未能接收文件（HTTP {code}）"),
+        }
+    } else {
+        anyhow!("传输失败，请检查文件是否变化、网络连接及对方的设备指纹")
+    }
+}
+
+pub async fn send(
+    alias: String,
+    peer: Peer,
+    files: Vec<PathBuf>,
+    events: UnboundedSender<Value>,
+) -> Result<()> {
+    ensure!(!files.is_empty(), "请先选择文件");
+    ensure!(files.len() <= 512, "每次最多发送 512 个文件，请分批选择");
+    ensure!(
+        !alias.trim().is_empty() && !alias.chars().any(char::is_control),
+        "设备名称无效"
+    );
+    ensure!(
+        peer.fingerprint.len() == 64 && peer.fingerprint.bytes().all(|c| c.is_ascii_hexdigit()),
+        "对方设备指纹无效，请重新搜索"
+    );
+    let host = match peer.endpoint {
+        SocketAddr::V6(addr) if addr.scope_id() != 0 => {
+            format!("{}%{}", addr.ip(), addr.scope_id())
+        }
+        _ => peer.endpoint.ip().to_string(),
+    };
+    let port = peer.endpoint.port();
+    let mut selections = Vec::with_capacity(files.len());
+    for path in files {
+        selections.push(open_selection(path).await?);
+    }
+
+    let identity = tokio::task::spawn_blocking(cert::generate_self_signed)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .context("无法创建本次传输的临时证书")?;
+    let client = LsHttpClientV2::try_new(
+        &identity.private_key_pem,
+        &identity.certificate_pem,
+        Some(peer.fingerprint),
+        None,
+    )
+    .map_err(|_| anyhow!("无法初始化安全连接"))?;
+    let request = PrepareUploadRequestDtoV2 {
+        info: RegisterDtoV2 {
+            alias,
+            version: PROTOCOL_VERSION_V2.to_owned(),
+            device_model: Some("EasyLink".to_owned()),
+            device_type: Some(if cfg!(any(target_os = "android", target_os = "ios")) {
+                DeviceType::Mobile
+            } else {
+                DeviceType::Desktop
+            }),
+            fingerprint: identity.fingerprint,
+            port: 53317,
+            protocol: Https,
+            download: false,
+        },
+        files: selections
+            .iter()
+            .map(|(dto, _)| (dto.id.clone(), dto.clone()))
+            .collect(),
+    };
+    let cancel = CancellationToken::new();
+    let prepared = timeout(
+        Duration::from_secs(180),
+        client.prepare_upload(Https, &host, port, None, request, None, cancel.clone()),
+    )
+    .await
+    .context("等待对方确认超时，请重新发送")?
+    .map_err(public_error)?;
+    ensure!(prepared.status_code == 200, "对方没有确认接收");
+    let session = prepared.response.context("未收到接收确认")?;
+    ensure!(!session.session_id.is_empty(), "对方返回的会话无效");
+    let total = selections.len();
+    let mut sent = 0;
+    for (dto, file) in selections {
+        // The receiver may approve a subset. Never send an unapproved file.
+        let Some(token) = session.files.get(&dto.id).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let _ = events.send(json!({"type":"sending", "name":dto.file_name}));
+        let body = Body::wrap_stream(chunks(file, dto.size));
+        if let Err(error) = client
+            .upload(
+                Https,
+                &host,
+                port,
+                None,
+                &session.session_id,
+                &dto.id,
+                token,
+                body,
+                cancel.clone(),
+            )
+            .await
+        {
+            let _ = timeout(
+                Duration::from_secs(3),
+                client.cancel(Https, &host, port, &session.session_id),
+            )
+            .await;
+            return Err(public_error(error));
+        }
+        sent += 1;
+        let _ = events.send(json!({"type":"sent", "name":dto.file_name}));
+    }
+    ensure!(sent == total, "对方只接收了 {sent}/{total} 个文件");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receiver_text_is_never_forwarded_to_the_ui() {
+        let err = ClientError::StatusCode(localsend::http::StatusCodeError {
+            status: 500,
+            message: Some("secret".into()),
+        });
+        let message = public_error(err).to_string();
+        assert!(message.contains("500"));
+        assert!(!message.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn reads_only_the_announced_size_and_fails_on_truncation() {
+        let contents = b"abcdef".as_slice();
+        let data = chunks(contents, 3).try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(data.concat(), b"abc");
+        assert!(chunks(contents, 0)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .is_empty());
+        let err = chunks(contents, 7)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn metadata_has_basename_and_checksum_and_handle_is_rewound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("易连.txt");
+        let contents = vec![42; 300_000];
+        tokio::fs::write(&path, &contents).await.unwrap();
+        let (dto, file) = open_selection(path).await.unwrap();
+        assert_eq!(dto.file_name, "易连.txt");
+        assert_eq!(
+            dto.sha256,
+            Some(localsend::crypto::hash::sha256_hex(&contents))
+        );
+        let data = chunks(file, dto.size)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(data.concat(), contents);
+        assert!(open_selection(dir.path().to_owned()).await.is_err());
+    }
+}
