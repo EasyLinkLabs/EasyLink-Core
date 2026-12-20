@@ -15,7 +15,9 @@
 - 仅在用户打开接收时监听。接收服务会在本机网络接口上开放临时端口。设备名称不代表身份，必须在发送前核对接收设备显示的指纹。临时证书在重新开启接收时更新。
 - 仅支持单层普通文件，每次至多 512 个。接收端要求客户端证书，不支持 PIN、文件夹或断点续传。关闭会话不会回滚已经保存的文件。
 - 接收确认、等待下一文件及接收数据块的空闲超时为 120 秒。检查可用空间不等于预留空间，传输中仍可能因其他程序占用空间或磁盘配额而中断。发送端按收到确认的文件索引排除已完成项，客户端可据此重试其余项。
-- 上游依赖复用不等于所有版本 LocalSend 互操作性已验证。暂未完成与原版产品的跨设备兼容性测试。
+- [官方 LocalSend CLI 1.19.1](https://github.com/EasyLinkLabs/EasyLink-Docs/blob/main/localsend-check.md) 已完成 Linux 同机隔离网络双向测试。图形客户端、不同系统的真机仍待验证。
+
+[核心持续集成](https://github.com/EasyLinkLabs/EasyLink-Core/actions/workflows/core.yml) · [三平台双进程测试](https://github.com/EasyLinkLabs/EasyLink-Docs/actions/workflows/duplex.yml)
 
 ## 本地运行
 

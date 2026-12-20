@@ -1,0 +1,29 @@
+name: Verify EasyLink-Core
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Resolve the pinned upstream and Cargo.lock
+        run: |
+          rustc --version
+          sh prepare.sh
+          cargo fetch --locked
+      - name: Verify formatting
+        run: cargo fmt --check
+      - name: Run core and API tests
+        run: cargo test --locked --offline
+      - name: Lint EasyLink code
+        run: cargo clippy --locked --offline --all-targets --no-deps -- -D warnings
