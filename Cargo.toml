@@ -1,0 +1,13 @@
+[package]
+name = "easylink-core"
+edition = "2021"
+version = "0.1.0"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+localsend = { path = ".upstream/packages/core", features = ["multicast"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+tokio-stream = "0.1"
