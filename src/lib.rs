@@ -1,8 +1,10 @@
 //! EasyLink 局域网发现与 LocalSend v2 HTTPS 文件收发。接收须逐次确认。
 mod bridge;
+mod progress;
 pub mod receiver;
 mod scan;
 pub mod sender;
+mod verify;
 use localsend::model::discovery::{DeviceType, MulticastMessageV2, ProtocolType};
 use localsend::model::transfer::FileDto;
 use localsend::serde_json;
@@ -112,3 +114,6 @@ pub fn preview_files(data: &[u8], available: u64) -> Result<OfferPreview, Previe
     }
     Ok(OfferPreview { files, total_bytes })
 }
+
+#[cfg(test)]
+mod transfer_tests;

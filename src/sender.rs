@@ -1,6 +1,6 @@
 //! Outgoing LocalSend v2 transfers. The fingerprint must belong to the peer
 //! the user selected. Discovery alone does not authenticate its owner.
-use crate::Peer;
+use crate::{progress::Progress, Peer};
 use anyhow::{anyhow, ensure, Context, Result};
 use bytes::Bytes;
 use futures_util::{stream, Stream, TryStreamExt};
@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use std::{io, net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
-use tokio::sync::mpsc::UnboundedSender;
-use tokio::time::timeout;
+use tokio::sync::{mpsc::UnboundedSender, watch};
+use tokio::time::{timeout, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -53,7 +53,7 @@ async fn open_selection(path: PathBuf) -> Result<(FileDto, File)> {
             .is_file(),
         "只支持普通文件，请勿选择文件夹或链接"
     );
-    let mut file = File::open(&path)
+    let file = File::open(&path)
         .await
         .map_err(|_| anyhow!("无法打开所选文件，请检查读取权限"))?;
     let meta = file
@@ -62,7 +62,25 @@ async fn open_selection(path: PathBuf) -> Result<(FileDto, File)> {
         .map_err(|_| anyhow!("无法读取文件信息"))?;
     ensure!(meta.is_file(), "只支持普通文件");
     let size = meta.len();
-    let digest = chunks(&mut file, size)
+    let dto = FileDto {
+        id: Uuid::new_v4().to_string(),
+        file_name: filename::normalize(name),
+        size,
+        file_type: "application/octet-stream".to_owned(),
+        sha256: None,
+        metadata: None,
+        preview: None,
+    };
+    Ok((dto, file))
+}
+
+async fn hash_selection(
+    dto: &mut FileDto,
+    file: &mut File,
+    mut report: impl FnMut(usize),
+) -> Result<()> {
+    let digest = chunks(&mut *file, dto.size)
+        .inspect_ok(move |data| report(data.len()))
         .try_fold(Sha256::new(), |mut h, data| async move {
             h.update(data);
             Ok(h)
@@ -72,27 +90,22 @@ async fn open_selection(path: PathBuf) -> Result<(FileDto, File)> {
     file.rewind()
         .await
         .map_err(|_| anyhow!("无法重新读取所选文件"))?;
-    let dto = FileDto {
-        id: Uuid::new_v4().to_string(),
-        file_name: filename::normalize(name),
-        size,
-        file_type: "application/octet-stream".to_owned(),
-        sha256: Some(
-            digest
-                .finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
-        ),
-        metadata: None,
-        preview: None,
-    };
-    Ok((dto, file))
+    dto.sha256 = Some(
+        digest
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    );
+    Ok(())
 }
 
 // Do not propagate a reqwest URL (which includes a file token), a local
 // filesystem error or untrusted text supplied by the receiver.
 fn public_error(err: ClientError) -> anyhow::Error {
+    if matches!(err, ClientError::Cancelled) {
+        return anyhow!("已取消发送");
+    }
     if let ClientError::StatusCode(status) = err {
         match status.status {
             401 => anyhow!("对方要求输入 PIN，当前版本暂不支持"),
@@ -113,10 +126,20 @@ pub async fn send(
     files: Vec<PathBuf>,
     events: UnboundedSender<Value>,
 ) -> Result<()> {
+    send_cancellable(alias, peer, files, events, CancellationToken::new()).await
+}
+
+pub(crate) async fn send_cancellable(
+    alias: String,
+    peer: Peer,
+    files: Vec<PathBuf>,
+    events: UnboundedSender<Value>,
+    cancel: CancellationToken,
+) -> Result<()> {
     ensure!(!files.is_empty(), "请先选择文件");
     ensure!(files.len() <= 512, "每次最多发送 512 个文件，请分批选择");
     ensure!(
-        !alias.trim().is_empty() && !alias.chars().any(char::is_control),
+        !alias.trim().is_empty() && alias.len() <= 256 && !alias.chars().any(char::is_control),
         "设备名称无效"
     );
     ensure!(
@@ -130,16 +153,34 @@ pub async fn send(
         _ => peer.endpoint.ip().to_string(),
     };
     let port = peer.endpoint.port();
-    let mut selections = Vec::with_capacity(files.len());
-    for path in files {
-        selections.push(open_selection(path).await?);
-    }
-
-    let identity = tokio::task::spawn_blocking(cert::generate_self_signed)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .context("无法创建本次传输的临时证书")?;
+    let prepare = async {
+        let mut selections = Vec::with_capacity(files.len());
+        let mut bytes = 0u64;
+        for path in files {
+            let selection = open_selection(path).await?;
+            bytes = bytes
+                .checked_add(selection.0.size)
+                .context("所选文件过大")?;
+            ensure!(bytes <= i64::MAX as u64, "所选文件过大");
+            selections.push(selection);
+        }
+        let hash = Progress::new(&events, "hash", None, selections.len(), bytes);
+        for (index, (dto, file)) in selections.iter_mut().enumerate() {
+            let report = hash.file(index, &dto.file_name, dto.size);
+            hash_selection(dto, file, report).await?;
+        }
+        let identity = tokio::task::spawn_blocking(cert::generate_self_signed)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .context("无法创建本次传输的临时证书")?;
+        Ok::<_, anyhow::Error>((selections, identity))
+    };
+    let (selections, identity) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => anyhow::bail!("已取消发送"),
+        result = prepare => result?,
+    };
     let client = LsHttpClientV2::try_new(
         &identity.private_key_pem,
         &identity.certificate_pem,
@@ -167,7 +208,7 @@ pub async fn send(
             .map(|(dto, _)| (dto.id.clone(), dto.clone()))
             .collect(),
     };
-    let cancel = CancellationToken::new();
+    let _ = events.send(json!({"type":"waiting"}));
     let prepared = timeout(
         Duration::from_secs(180),
         client.prepare_upload(Https, &host, port, None, request, None, cancel.clone()),
@@ -179,37 +220,59 @@ pub async fn send(
     let session = prepared.response.context("未收到接收确认")?;
     ensure!(!session.session_id.is_empty(), "对方返回的会话无效");
     let total = selections.len();
+    let accepted_bytes = selections
+        .iter()
+        .filter(|(dto, _)| session.files.get(&dto.id).is_some_and(|v| !v.is_empty()))
+        .map(|(dto, _)| dto.size)
+        .sum();
+    let progress = Progress::new(&events, "send", None, total, accepted_bytes);
     let mut sent = 0;
-    for (dto, file) in selections {
-        // The receiver may approve a subset. Never send an unapproved file.
+    for (index, (dto, file)) in selections.into_iter().enumerate() {
         let Some(token) = session.files.get(&dto.id).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let _ = events.send(json!({"type":"sending", "name":dto.file_name}));
-        let body = Body::wrap_stream(chunks(file, dto.size));
-        if let Err(error) = client
-            .upload(
-                Https,
-                &host,
-                port,
-                None,
-                &session.session_id,
-                &dto.id,
-                token,
-                body,
-                cancel.clone(),
-            )
-            .await
-        {
+        let _ = events.send(json!({"type":"sending", "name":dto.file_name, "index":index}));
+        let mut report = progress.file(index, &dto.file_name, dto.size);
+        let (heartbeat, mut activity) = watch::channel(Instant::now());
+        let body = Body::wrap_stream(chunks(file, dto.size).inspect_ok(move |data| {
+            report(data.len());
+            heartbeat.send_replace(Instant::now());
+        }));
+        let upload = client.upload(
+            Https,
+            &host,
+            port,
+            None,
+            &session.session_id,
+            &dto.id,
+            token,
+            body,
+            cancel.clone(),
+        );
+        tokio::pin!(upload);
+        // Timeout a stalled request, not the whole transfer. The final response
+        // is also covered, even after reqwest has finished reading the body.
+        let result = loop {
+            let until = *activity.borrow_and_update() + Duration::from_secs(120);
+            tokio::select! {
+                result = &mut upload => break result.map_err(public_error),
+                _ = tokio::time::sleep_until(until) => {
+                    if *activity.borrow() + Duration::from_secs(120) <= Instant::now() {
+                        break Err(anyhow!("发送超时，请检查网络连接"));
+                    }
+                }
+            }
+        };
+        if let Err(error) = result {
             let _ = timeout(
                 Duration::from_secs(3),
                 client.cancel(Https, &host, port, &session.session_id),
             )
             .await;
-            return Err(public_error(error));
+            return Err(error);
         }
         sent += 1;
-        let _ = events.send(json!({"type":"sent", "name":dto.file_name}));
+        let _ = events.send(json!({"type":"sent", "name":dto.file_name,"index":index}));
     }
     ensure!(sent == total, "对方只接收了 {sent}/{total} 个文件");
     Ok(())
@@ -253,7 +316,12 @@ mod tests {
         let path = dir.path().join("易连.txt");
         let contents = vec![42; 300_000];
         tokio::fs::write(&path, &contents).await.unwrap();
-        let (dto, file) = open_selection(path).await.unwrap();
+        let (mut dto, mut file) = open_selection(path).await.unwrap();
+        let mut hashed = 0usize;
+        hash_selection(&mut dto, &mut file, |n| hashed += n)
+            .await
+            .unwrap();
+        assert_eq!(hashed, contents.len());
         assert_eq!(dto.file_name, "易连.txt");
         assert_eq!(
             dto.sha256,

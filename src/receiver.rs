@@ -1,4 +1,5 @@
 //! LocalSend v2 HTTPS receiver. Only an explicit per-session approval opens a file.
+use crate::progress::Progress;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use bytes::Bytes;
 use localsend::{
@@ -22,7 +23,7 @@ use localsend::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     io::ErrorKind,
     path::{Path, PathBuf},
     time::Duration,
@@ -55,6 +56,7 @@ pub async fn listen(alias: String, events: Events, commands: Commands) -> Result
     if commands.is_closed() || events.is_closed() {
         return Ok(());
     }
+    let _identity = crate::scan::local_identity(&identity.fingerprint);
     let (event_tx, event_rx) = mpsc::channel(32);
     let (stop_tx, stop_rx) = oneshot::channel();
     let kind = if cfg!(any(target_os = "android", target_os = "ios")) {
@@ -131,13 +133,13 @@ async fn announce(device: MulticastDevice, mut shutdown: oneshot::Receiver<()>) 
     let repeat = async {
         loop {
             listener.announce().await;
-            time::sleep(Duration::from_secs(7)).await;
+            time::sleep(Duration::from_secs(4)).await;
         }
     };
     tokio::select! {
         _ = &mut shutdown => (),
         _ = repeat => (),
-        _ = async { while incoming.recv().await.is_some() {} } => (),
+        _ = async { while let Some(event) = incoming.recv().await { crate::scan::observed(event); } } => (),
     }
     let _ = stop.send(());
     listener.wait_stopped().await;
@@ -145,14 +147,110 @@ async fn announce(device: MulticastDevice, mut shutdown: oneshot::Receiver<()>) 
 
 struct Pending {
     id: String,
-    files: HashSet<String>,
+    indices: HashMap<String, usize>,
+    total: u64,
     decision: oneshot::Sender<Decision>,
+}
+
+impl Pending {
+    fn show(
+        id: String,
+        files: HashMap<String, FileDto>,
+        alias: &str,
+        fingerprint: String,
+        decision: oneshot::Sender<Decision>,
+        events: &Events,
+    ) -> Self {
+        let mut sorted: Vec<_> = files.into_values().collect();
+        // The UI indexes the exact order in this message, even when the
+        // sender uses duplicate names or starts multiple uploads at once.
+        sorted.sort_by(|a, b| (&a.file_name, &a.id).cmp(&(&b.file_name, &b.id)));
+        let list: Vec<_> = sorted
+            .iter()
+            .map(|f| json!({"name":f.file_name, "size":f.size}))
+            .collect();
+        let total = sorted.iter().map(|f| f.size).sum(); // checked by valid_offer
+        let indices = sorted
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| (f.id, i))
+            .collect();
+        let _ = events.send(json!({
+            "type":"offer","id":id,"alias":alias,"files":list,"fingerprint":fingerprint
+        }));
+        Self {
+            id,
+            indices,
+            total,
+            decision,
+        }
+    }
+
+    async fn approve(
+        self,
+        command: &Value,
+        events: &Events,
+        commands: &Commands,
+    ) -> Option<Active> {
+        let Some(directory) = command["directory"]
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        else {
+            let _ = self.decision.send(Decision::Decline);
+            error(events, &self.id, "请选择已有的接收文件夹");
+            return None;
+        };
+        // Probe only the chosen volume after permission. Concurrent disk
+        // usage and late quota errors still have to be handled during writes.
+        let probe = tokio::task::spawn_blocking(move || {
+            if !directory.is_dir() {
+                return None;
+            }
+            let available = fs4::available_space(&directory).ok()?;
+            Some((directory, available))
+        });
+        let Ok(Ok(Some((directory, available)))) =
+            time::timeout(Duration::from_secs(5), probe).await
+        else {
+            let _ = self.decision.send(Decision::Decline);
+            error(events, &self.id, "无法检查所选文件夹的剩余空间，请重新选择");
+            return None;
+        };
+        if self.total > available {
+            let _ = self.decision.send(Decision::Decline);
+            let _ = events.send(json!({"type":"error","id":self.id,
+                "code":"insufficient_space","message":"接收文件夹的剩余空间不足",
+                "required":self.total,"available":available}));
+            return None;
+        }
+        if events.is_closed() || commands.is_closed() {
+            let _ = self.decision.send(Decision::Decline);
+            return None;
+        }
+        let remaining = self.indices.len();
+        let accepted = self.indices.keys().cloned().collect();
+        if self.decision.send(Decision::Accept(accepted)).is_err() {
+            error(events, &self.id, "发送方已断开连接");
+            return None;
+        }
+        let progress = Progress::new(events, "receive", Some(&self.id), remaining, self.total);
+        Some(Active {
+            id: self.id,
+            directory,
+            remaining,
+            indices: self.indices,
+            progress,
+        })
+    }
 }
 
 struct Active {
     id: String,
     directory: PathBuf,
     remaining: usize,
+    indices: HashMap<String, usize>,
+    progress: Progress,
 }
 
 fn error(events: &Events, id: &str, message: &str) {
@@ -180,7 +278,12 @@ async fn serve(
                 if command["action"] == "cancel" && active.as_ref().is_some_and(|a| command["id"] == a.id) {
                     if let Some(a) = active.take() {
                         writes.shutdown().await;
-                        server.cancel_v2_session(&a.id).await;
+                        if !server.cancel_v2_session(&a.id).await {
+                            // accept and cancel may arrive in one poll. Give the
+                            // upstream prepare handler a turn to activate its slot.
+                            tokio::task::yield_now().await;
+                            server.cancel_v2_session(&a.id).await;
+                        }
                         error(&events,&a.id,"已取消接收");
                     }
                     continue;
@@ -195,19 +298,8 @@ async fn serve(
                     error(&events, &p.id, "已拒绝接收");
                     continue;
                 }
-                let Some(directory) = command["directory"].as_str().map(PathBuf::from)
-                    .filter(|path| path.is_absolute() && path.is_dir()) else {
-                    let _ = p.decision.send(Decision::Decline);
-                    error(&events, &p.id, "请选择已有的接收文件夹");
-                    continue;
-                };
-                let remaining = p.files.len();
-                if p.decision.send(Decision::Accept(p.files)).is_ok() {
-                    active = Some(Active { id: p.id, directory, remaining });
-                    deadline = Instant::now() + IDLE;
-                } else {
-                    error(&events, &p.id, "发送方已断开连接");
-                }
+                active = p.approve(&command, &events, &commands).await;
+                deadline = Instant::now() + IDLE;
             }
             _ = time::sleep_until(deadline),
                 if pending.is_some() || (active.is_some() && writes.is_empty()) => {
@@ -223,22 +315,18 @@ async fn serve(
             event = incoming.recv() => match event {
                 None | Some(Event::ListenerFailed{..}) => break Err(anyhow!("接收服务已中断，请重新启动")),
                 Some(Event::PrepareUpload { session_id, sender_fingerprint, info, files, decision_tx, .. }) => {
+                    let Some(fingerprint) = sender_fingerprint else {
+                        let _ = decision_tx.send(Decision::Decline);
+                        continue;
+                    };
                     let alias = info.alias.trim();
                     if pending.is_some() || active.is_some() || alias.is_empty() || alias.len() > 256
-                        || alias.chars().any(char::is_control) || sender_fingerprint.is_none()
+                        || alias.chars().any(char::is_control)
                         || !valid_offer(&files) {
                         let _ = decision_tx.send(Decision::Decline);
                         continue;
                     }
-                    let mut list: Vec<_> = files.values().map(|f| json!({
-                        "name":f.file_name, "size":f.size
-                    })).collect();
-                    list.sort_by(|a,b| a["name"].as_str().cmp(&b["name"].as_str()));
-                    let _ = events.send(json!({
-                        "type":"offer","id":session_id,"alias":alias,
-                        "files":list,"fingerprint":sender_fingerprint
-                    }));
-                    pending = Some(Pending {id:session_id,files:files.into_keys().collect(),decision:decision_tx});
+                    pending = Some(Pending::show(session_id, files, alias, fingerprint, decision_tx, &events));
                     deadline = Instant::now() + IDLE;
                 }
                 Some(Event::PrepareUploadAborted {session_id}) => {
@@ -249,13 +337,19 @@ async fn serve(
                 }
                 Some(Event::FileUpload {session_id, file, target_tx, ..}) => {
                     let Some(a) = active.as_ref().filter(|a| a.id == session_id) else {continue};
+                    let Some(&index) = a.indices.get(&file.id) else {continue};
                     let (binary_tx, binary_rx) = mpsc::channel(16);
-                    let (reply, result_rx) = oneshot::channel();
+                    let (mut reply, result_rx) = oneshot::channel();
                     if target_tx.send(FileUploadTarget::Stream { binary_tx, result_rx }).is_ok() {
                         let directory = a.directory.clone();
+                        let report = a.progress.file(index,&file.file_name,file.size);
                         writes.spawn(async move {
-                            let stage = stage_file(&directory, &file, binary_rx).await;
-                            Completion {stage, name:file.file_name, reply}
+                            let stage = tokio::select! {
+                                biased;
+                                _ = reply.closed() => Err(anyhow!("发送方已断开连接")),
+                                result = stage_file(&directory,&file,binary_rx,report) => result,
+                            };
+                            Completion {stage, name:file.file_name, index, reply}
                         });
                     }
                 }
@@ -263,6 +357,7 @@ async fn serve(
                     if let Some(a) = active.as_ref().filter(|a| a.id == session_id) {
                         // Finished also covers failed uploads in LocalSend. Count only files
                         // that were actually verified and committed to disk.
+                        writes.shutdown().await;
                         if reason == SessionEndReasonV2::Cancelled {
                             error(&events,&session_id,"发送方已取消");
                         } else if a.remaining != 0 {
@@ -270,23 +365,23 @@ async fn serve(
                         } else {
                             let _ = events.send(json!({"type":"done","id":session_id}));
                         }
-                        writes.shutdown().await;
                         active = None;
                     }
                 }
-                Some(Event::Register{..} | Event::CancelReceived{..}) => {}
+                Some(Event::Register{ip, info}) => crate::scan::registered(ip, info),
+                Some(Event::CancelReceived{..}) => {}
             },
             Some(completed) = writes.join_next(), if !writes.is_empty() => {
                 let Some(a) = active.as_mut() else { continue };
                 let result = match completed {
-                    Ok(file) => file.commit(&a.directory),
+                    Ok(file) => {let index=file.index; file.commit(&a.directory).map(|path| (path,index))},
                     Err(_) => Err(anyhow!("文件写入任务中断")),
                 };
                 match result {
-                    Ok(path) => {
+                    Ok((path,index)) => {
                         a.remaining -= 1;
                         deadline = Instant::now() + IDLE;
-                        let _ = events.send(json!({"type":"received","id":a.id,"path":path}));
+                        let _ = events.send(json!({"type":"received","id":a.id,"path":path,"index":index}));
                     }
                     Err(e) => {
                         server.cancel_v2_session(&a.id).await;
@@ -302,7 +397,7 @@ async fn serve(
     result
 }
 
-fn valid_offer(files: &std::collections::HashMap<String, FileDto>) -> bool {
+fn valid_offer(files: &HashMap<String, FileDto>) -> bool {
     if files.len() > 512 {
         return false;
     }
@@ -323,6 +418,9 @@ fn valid_offer(files: &std::collections::HashMap<String, FileDto>) -> bool {
         let Some(next) = total.checked_add(file.size) else {
             return false;
         };
+        if next > i64::MAX as u64 {
+            return false;
+        } // C ABI sizes are Dart int
         total = next;
     }
     !files.is_empty()
@@ -334,6 +432,7 @@ async fn stage_file(
     dir: &Path,
     file: &FileDto,
     mut chunks: mpsc::Receiver<Bytes>,
+    mut report: impl FnMut(usize),
 ) -> Result<TempPath> {
     let (handle, temp) = tempfile::Builder::new()
         .prefix(".easylink-part-")
@@ -357,6 +456,7 @@ async fn stage_file(
             .write_all(&chunk)
             .await
             .context("无法写入文件，请确认剩余空间")?;
+        report(chunk.len());
     }
     ensure!(remaining == 0, "文件接收不完整");
     if let Some(expected) = &file.sha256 {
@@ -385,6 +485,7 @@ async fn stage_file(
 struct Completion {
     stage: Result<TempPath>,
     name: String,
+    index: usize,
     reply: Reply,
 }
 
@@ -456,7 +557,7 @@ mod tests {
     async fn same_name_does_not_overwrite() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = offer("测试.txt", b"new");
-        let staged = stage_file(dir.path(), &file, chunks(b"new")).await?;
+        let staged = stage_file(dir.path(), &file, chunks(b"new"), |_| {}).await?;
         // A competing writer created the name *after* staging began.
         fs::write(dir.path().join("测试.txt"), b"old")?;
         let destination = publish(staged, dir.path(), &file.file_name)?;
@@ -471,7 +572,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let file = offer("a.txt", b"abc");
         for bad in [b"ab".as_slice(), b"abcx", b"def"] {
-            assert!(stage_file(dir.path(), &file, chunks(bad)).await.is_err());
+            assert!(stage_file(dir.path(), &file, chunks(bad), |_| {})
+                .await
+                .is_err());
             assert_eq!(fs::read_dir(dir.path())?.count(), 0);
         }
         Ok(())
@@ -481,12 +584,13 @@ mod tests {
     async fn dropped_request_does_not_publish_even_after_full_write() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = offer("a.txt", b"abc");
-        let stage = stage_file(dir.path(), &file, chunks(b"abc")).await;
+        let stage = stage_file(dir.path(), &file, chunks(b"abc"), |_| {}).await;
         let (reply, answer) = oneshot::channel();
         drop(answer);
         let completed = Completion {
             stage,
             name: file.file_name,
+            index: 0,
             reply,
         };
         assert!(completed.commit(dir.path()).is_err());
@@ -590,9 +694,15 @@ mod tests {
             )
             .await;
         assert!(result.is_err());
-        let error = time::timeout(Duration::from_secs(10), rx.recv())
-            .await?
-            .unwrap();
+        let error = time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = rx.recv().await.unwrap();
+                if event["type"] != "progress" {
+                    break event;
+                }
+            }
+        })
+        .await?;
         assert_eq!(error["type"], "error");
         assert_eq!(error["id"], session.session_id);
         assert!(error["message"].as_str().unwrap().contains("校验"));

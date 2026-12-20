@@ -18,6 +18,11 @@ enum Request {
         alias: String,
     },
     Scan,
+    Identity,
+    Verify {
+        endpoint: SocketAddr,
+        fingerprint: String,
+    },
     Send {
         alias: String,
         endpoint: SocketAddr,
@@ -37,6 +42,27 @@ async fn run(
     mut commands: UnboundedReceiver<Value>,
 ) -> anyhow::Result<()> {
     match request {
+        Request::Verify {
+            endpoint,
+            fingerprint,
+        } => tokio::select! {
+            _ = commands.recv() => return Ok(()),
+            result = crate::verify::verify(endpoint,fingerprint) => {let _ = events.send(result?);},
+        },
+        Request::Identity => {
+            let identity =
+                tokio::task::spawn_blocking(localsend::crypto::cert::generate_self_signed)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .ok_or_else(|| anyhow::anyhow!("无法创建临时证书"))?;
+            // Only the local FFI caller receives the key. Never log a failed send
+            // or propagate a SendError that could carry the complete JSON value.
+            let _ = events.send(
+                json!({"type":"identity", "fingerprint":identity.fingerprint,
+                "certificate":identity.certificate_pem, "key":identity.private_key_pem}),
+            );
+        }
         Request::Listen { alias } => receiver::listen(alias, events.clone(), commands).await?,
         Request::Scan => tokio::select! {
             _ = commands.recv() => return Ok(()),
@@ -58,9 +84,21 @@ async fn run(
                 fingerprint,
                 mobile: false,
             };
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let operation =
+                sender::send_cancellable(alias, peer, files, events.clone(), cancel.clone());
+            tokio::pin!(operation);
             tokio::select! {
-                _ = commands.recv() => return Ok(()),
-                result = sender::send(alias, peer, files, events.clone()) => result?,
+                result = &mut operation => result?,
+                _ = async {
+                    while let Some(command) = commands.recv().await {
+                        if command["action"] == "cancel" { break; }
+                    }
+                } => {
+                    cancel.cancel();
+                    // Let the HTTP client release a session it has already opened.
+                    operation.await?;
+                },
             }
         }
     }
@@ -145,5 +183,35 @@ pub unsafe extern "C" fn el_free(event: *mut c_char) {
 pub unsafe extern "C" fn el_close(job: *mut Job) {
     if !job.is_null() {
         drop(unsafe { Box::from_raw(job) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use localsend::crypto::cert::fingerprint_from_cert_der;
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+
+    #[tokio::test]
+    async fn media_identity_is_ephemeral_and_matches_its_certificate() {
+        let mut previous = String::new();
+        for _ in 0..2 {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (_commands, input) = mpsc::unbounded_channel();
+            let request = serde_json::from_str(r#"{"action":"identity"}"#).unwrap();
+            run(request, &tx, input).await.unwrap();
+            let event = rx.recv().await.unwrap();
+            assert_eq!(event["type"], "identity");
+            let certificate =
+                CertificateDer::from_pem_slice(event["certificate"].as_str().unwrap().as_bytes())
+                    .unwrap();
+            let key =
+                PrivateKeyDer::from_pem_slice(event["key"].as_str().unwrap().as_bytes()).unwrap();
+            assert!(!key.secret_der().is_empty());
+            let fingerprint = fingerprint_from_cert_der(&certificate);
+            assert_ne!(previous, fingerprint);
+            assert_eq!(event["fingerprint"], fingerprint);
+            previous = fingerprint;
+        }
     }
 }
