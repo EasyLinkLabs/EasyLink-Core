@@ -61,6 +61,7 @@ impl Inbox {
         };
         tokio::spawn(sender::send_cancellable(
             "手机".into(),
+            Default::default(),
             peer,
             files,
             events,
@@ -224,6 +225,27 @@ async fn oversized_offer_declined_before_any_bytes_are_uploaded() -> Result<()> 
         )]
         .into(),
     };
+    // A self-reported sender fingerprint cannot override the one verified
+    // in the TLS handshake, even if all other metadata look plausible.
+    let mut spoofed = request.clone();
+    spoofed.info.fingerprint = "00".repeat(32);
+    let rejected = timeout(
+        WAIT,
+        client.prepare_upload(
+            ProtocolType::Https,
+            "127.0.0.1",
+            receiver.port,
+            None,
+            spoofed,
+            None,
+            CancellationToken::new(),
+        ),
+    )
+    .await?;
+    assert!(
+        matches!(rejected, Err(localsend::http::client::ClientError::StatusCode(s)) if s.status == 403)
+    );
+    assert!(receiver.events.try_recv().is_err());
     let prepare = client.prepare_upload(
         ProtocolType::Https,
         "127.0.0.1",

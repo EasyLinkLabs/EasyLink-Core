@@ -12,9 +12,29 @@
 
 ## 发现与连接
 
-- `{"action":"scan"}` 监听附近的 HTTPS 设备，最多 8 秒或 128 个。每台设备产生一条 `peer` 事件，包含 `alias`、`mobile`、`endpoint` 和 `fingerprint`。重名设备按指纹区分。组播通告中的名称和指纹都是对方声明，用户仍需核对。
+- `{"action":"scan"}` 监听附近的 HTTPS 设备，最多 8 秒或 128 个。每台设备产生一条 `peer` 事件，包含 `alias`、`icon`、`mobile`、`endpoint` 和 `fingerprint`。重名设备按指纹区分。组播通告中的名称和指纹都是对方声明，用户仍需核对。
 - `{"action":"verify","endpoint":"192.168.1.20:53317","fingerprint":"…"}` 使用二维码内的地址和 64 位十六进制指纹发起双向 TLS 认证。只接受 RFC 1918 IPv4 地址和 1024 以上（含）的端口。只请求 LocalSend v2 的设备信息，不走代理、不跟随重定向，最多读取 8 KiB 响应体，网络超时 5 秒，生成临时证书另计。
 - 核对成功返回 `peer`。调用方仍应检查二维码格式、时效和设备别名，送出文件时再次使用相同指纹。失败返回 `failed` 及可展示的 `message`。
+
+## 本机文件身份与图标
+
+`listen` 和 `send` 接受可选的 `identity` 与 `icon`。省略身份（或传入 `null`）时，每个任务仍创建新的临时证书。使用稳定身份的客户端应先确保平台提供安全存储。
+
+1. 首次配置时单独调用 `{"action":"fileIdentity"}`。它每次生成一份新的 LocalSend 自签证书，仅通过当前本机句柄返回 `fileIdentity` 和 `finished`。事件包括 `certificate`（单张 PEM 证书）、`key`（PKCS#8 PEM 私钥）和 `fingerprint`（证书 DER 的 SHA-256，64 位大写十六进制）。私钥由系统随机源生成，当前上游采用 RSA-2048。
+2. 在系统安全存储中保存这三个字段。恢复时可向 `checkFileIdentity` 请求传入 `identity`，值为这三个字段组成的对象，或完整的 `fileIdentity` 事件。成功仅返回 `{"type":"fileIdentityChecked","fingerprint":"…"}` 和 `finished`。生成和预检都不会启动网络服务。
+3. 将上述对象作为 `listen` 或 `send` 请求的 `identity` 传入。两端都复用各自的本机身份，可让同一台设备在发送和接收时使用同一指纹。`send.fingerprint` 始终是**对方**的证书指纹，`send.identity.fingerprint` 是**本机**的指纹。
+4. 每次接入时会核对证书有效期、自签名、证书指纹及私钥匹配关系。材料损坏、替换或用途标记错误会被拒绝，格式无法解析时直接返回空句柄。客户端不应自动覆盖旧身份或延续旧信任，应让用户明确选择恢复、重置或临时使用。重置时关闭旧任务，删除安全存储里的旧身份，重新生成并与对端核对。
+
+**保密要求**　只有调用者负责持久化，核心不会将私钥写入文件。不得在二维码、组播、网络请求、普通偏好设置、日志或异常上报中包含身份对象、含身份的请求或生成事件。分享时按需构造只含地址、名称和公开指纹等必要字段的新对象。及时调用 `el_free` 和 `el_close`，并清理调用方的临时数据。桥接层会擦除交还的事件缓冲区，但无法保证 Dart、TLS 库或其他进程内副本被同步清除。稳定指纹会随接收服务通告，局域网内的观察者可据此关联设备。
+
+| `icon` | `mobile` | LocalSend `deviceType` | LocalSend `deviceModel` |
+| --- | --- | --- | --- |
+| `phone` | true | mobile | EasyLink Phone |
+| `tablet` | true | mobile | EasyLink Tablet |
+| `desktop` | false | desktop | EasyLink Desktop |
+| `laptop` | false | desktop | EasyLink Laptop |
+
+省略图标时，Android 和 iOS 默认用 `phone`，其他系统默认用 `desktop`。例如 `{"action":"listen","alias":"我的笔记本","icon":"laptop"}`。本机通告、设备信息和发送请求使用标准 LocalSend v2 字段。对方没有易连型号时按 `deviceType` 回退为手机或电脑。图标、名称和地址均不可用于授权。
 
 ## 文件传输
 
@@ -24,11 +44,13 @@
 
 | 事件 | 数据和含义 |
 | --- | --- |
-| `listening` | `port` 和当前接收实例的 `fingerprint`。 |
-| `offer` | `id`、`alias`、`fingerprint`、`files`。每个文件包含 `name` 和 `size`。客户端逐个会话询问用户。 |
+| `listening` | `port`、`icon`、`mobile` 和当前接收实例的 `fingerprint`。 |
+| `offer` | `id`、`alias`、`icon`、`mobile`、`fingerprint`、`files`。每个文件包含 `name` 和 `size`。客户端逐个会话询问用户。 |
 | `received` | `id`、`index` 和最终实际保存的 `path`。同名冲突自动加序号。 |
 | `done` | 收到会话 `id` 下的所有文件。 |
 | `error` | `id` 和 `message`。预检空间不足另含 `code="insufficient_space"`、`required` 和 `available`（字节）。 |
+
+`offer.fingerprint` 取自发送方在双向 TLS 握手中实际出示的证书。未出示证书或声明与证书不符时不会产生 `offer`。这证明了证书持有关系，仍需用户确认首次配对和每次收件。普通 `scan` 返回的 `peer` 不能作为已认证设备，稳定身份也不授予音视频权限。
 
 接收任务通过 `{"action":"accept","id":"…","directory":"/existing/directory"}` 选择已有文件夹，通过 `{"action":"reject","id":"…"}` 拒绝。取消接收使用 `{"action":"cancel","id":"…"}`，取消发送使用 `{"action":"cancel"}`。发送端取消后以 `failed` 结束，接收端当前会话用 `error` 报告中断。已保存的完整文件会保留，尚未发布的临时文件会清理。网络中断时，对端可能需要等到超时后才能释放会话。
 

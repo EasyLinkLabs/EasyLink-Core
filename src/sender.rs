@@ -1,13 +1,16 @@
 //! Outgoing LocalSend v2 transfers. The fingerprint must belong to the peer
 //! the user selected. Discovery alone does not authenticate its owner.
-use crate::{progress::Progress, Peer};
+use crate::{
+    device::{DeviceOptions, FileIdentity},
+    progress::Progress,
+    Peer,
+};
 use anyhow::{anyhow, ensure, Context, Result};
 use bytes::Bytes;
 use futures_util::{stream, Stream, TryStreamExt};
-use localsend::crypto::cert;
 use localsend::http::client::{ClientError, LsHttpClientV2};
 use localsend::http::dto_v2::{PrepareUploadRequestDtoV2, RegisterDtoV2};
-use localsend::model::discovery::{DeviceType, ProtocolType::Https, PROTOCOL_VERSION_V2};
+use localsend::model::discovery::{ProtocolType::Https, PROTOCOL_VERSION_V2};
 use localsend::model::transfer::FileDto;
 use localsend::reqwest::Body;
 use localsend::util::filename::{self, Rules};
@@ -126,11 +129,20 @@ pub async fn send(
     files: Vec<PathBuf>,
     events: UnboundedSender<Value>,
 ) -> Result<()> {
-    send_cancellable(alias, peer, files, events, CancellationToken::new()).await
+    send_cancellable(
+        alias,
+        DeviceOptions::default(),
+        peer,
+        files,
+        events,
+        CancellationToken::new(),
+    )
+    .await
 }
 
 pub(crate) async fn send_cancellable(
     alias: String,
+    device: DeviceOptions,
     peer: Peer,
     files: Vec<PathBuf>,
     events: UnboundedSender<Value>,
@@ -153,7 +165,9 @@ pub(crate) async fn send_cancellable(
         _ => peer.endpoint.ip().to_string(),
     };
     let port = peer.endpoint.port();
+    let icon = device.icon;
     let prepare = async {
+        let identity = FileIdentity::resolve(device.identity).await?;
         let mut selections = Vec::with_capacity(files.len());
         let mut bytes = 0u64;
         for path in files {
@@ -169,11 +183,6 @@ pub(crate) async fn send_cancellable(
             let report = hash.file(index, &dto.file_name, dto.size);
             hash_selection(dto, file, report).await?;
         }
-        let identity = tokio::task::spawn_blocking(cert::generate_self_signed)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .context("无法创建本次传输的临时证书")?;
         Ok::<_, anyhow::Error>((selections, identity))
     };
     let (selections, identity) = tokio::select! {
@@ -182,22 +191,19 @@ pub(crate) async fn send_cancellable(
         result = prepare => result?,
     };
     let client = LsHttpClientV2::try_new(
-        &identity.private_key_pem,
-        &identity.certificate_pem,
+        &identity.key,
+        &identity.certificate,
         Some(peer.fingerprint),
         None,
     )
     .map_err(|_| anyhow!("无法初始化安全连接"))?;
+    drop(identity.key);
     let request = PrepareUploadRequestDtoV2 {
         info: RegisterDtoV2 {
             alias,
             version: PROTOCOL_VERSION_V2.to_owned(),
-            device_model: Some("EasyLink".to_owned()),
-            device_type: Some(if cfg!(any(target_os = "android", target_os = "ios")) {
-                DeviceType::Mobile
-            } else {
-                DeviceType::Desktop
-            }),
+            device_model: Some(icon.model()),
+            device_type: Some(icon.kind()),
             fingerprint: identity.fingerprint,
             port: 53317,
             protocol: Https,

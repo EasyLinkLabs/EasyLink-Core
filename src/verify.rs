@@ -2,9 +2,7 @@
 //! advertised certificate before sending HTTP, and cap the JSON response.
 //! LocalSend's in-crate info() client currently has no response size limit.
 use anyhow::{ensure, Context, Result};
-use localsend::{
-    crypto::cert, http::dto_v2::InfoResponseDtoV2, model::discovery::DeviceType, reqwest,
-};
+use localsend::{crypto::cert, http::dto_v2::InfoResponseDtoV2, reqwest};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{self, WebPkiSupportedAlgorithms},
@@ -90,16 +88,22 @@ pub(crate) async fn verify(endpoint: SocketAddr, fingerprint: String) -> Result<
     let info = request(endpoint, &fingerprint, &identity)
         .await
         .context("无法核对设备身份，请检查网络并重新扫码")?;
+    checked_peer(endpoint, &fingerprint, info)
+}
+
+fn checked_peer(endpoint: SocketAddr, fingerprint: &str, info: InfoResponseDtoV2) -> Result<Value> {
     ensure!(
-        info.fingerprint.eq_ignore_ascii_case(&fingerprint)
+        info.fingerprint.eq_ignore_ascii_case(fingerprint)
             && info.version.starts_with("2.")
             && !info.alias.trim().is_empty()
             && info.alias.len() <= 256
             && !info.alias.chars().any(char::is_control),
         "设备信息与二维码不一致，请重新扫码"
     );
+    let icon =
+        crate::device::Icon::from_peer(info.device_type.as_ref(), info.device_model.as_deref());
     Ok(json!({"type":"peer","alias":info.alias,"endpoint":endpoint,
-        "fingerprint":fingerprint.to_ascii_uppercase(),"mobile":info.device_type==Some(DeviceType::Mobile)}))
+        "fingerprint":fingerprint.to_ascii_uppercase(),"mobile":icon.mobile(),"icon":icon}))
 }
 
 async fn request(
@@ -171,14 +175,27 @@ mod tests {
     async fn local_peer_must_present_the_pinned_tls_identity() -> Result<()> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (commands, input) = tokio::sync::mpsc::unbounded_channel();
-        let listener = tokio::spawn(crate::receiver::listen("测试设备".into(), tx, input));
+        let device = crate::device::DeviceOptions {
+            icon: crate::device::Icon::Laptop,
+            identity: None,
+        };
+        let listener = tokio::spawn(crate::receiver::listen_with_options(
+            "测试设备".into(),
+            device,
+            tx,
+            input,
+        ));
         let identity = tokio::task::spawn_blocking(cert::generate_self_signed).await??;
         let ready = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await?
             .unwrap();
         let ip = SocketAddr::from(([127, 0, 0, 1], ready["port"].as_u64().unwrap() as u16));
         let pin = ready["fingerprint"].as_str().unwrap();
-        assert_eq!(request(ip, pin, &identity).await?.alias, "测试设备");
+        let info = request(ip, pin, &identity).await?;
+        let peer = checked_peer(ip, pin, info)?;
+        assert_eq!(peer["alias"], "测试设备");
+        assert_eq!(peer["icon"], "laptop");
+        assert_eq!(peer["mobile"], false);
         assert!(request(ip, &"00".repeat(32), &identity).await.is_err());
         drop(commands);
         listener.await??;

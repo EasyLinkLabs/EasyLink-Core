@@ -1,6 +1,6 @@
 //! Finite discovery window. A scan never starts an upload server. If the user
 //! already enabled receiving, reuse its mTLS registration replies as well.
-use crate::peer_from_message;
+use crate::{device::Icon, peer_from_message};
 use localsend::http::{dto_v2::RegisterDtoV2, server::PeerIp};
 use localsend::model::discovery::{MulticastMessageV2, ProtocolType, PROTOCOL_VERSION_V2};
 use localsend::multicast::{
@@ -9,7 +9,7 @@ use localsend::multicast::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{LazyLock, Mutex},
     time::Duration,
@@ -20,19 +20,27 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 // never blocks the receiver and a new scan does not replay old registrations.
 static OBSERVATIONS: LazyLock<broadcast::Sender<MulticastEvent>> =
     LazyLock::new(|| broadcast::channel(64).0);
-static LOCAL: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+// During a settings change the replacement listener may start before the old
+// one shuts down. Keep suppressing the shared identity until both stop.
+static LOCAL: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
 
 pub(crate) struct LocalIdentity(String);
 
 pub(crate) fn local_identity(fingerprint: &str) -> LocalIdentity {
     let key = fingerprint.to_ascii_uppercase();
-    LOCAL.lock().unwrap().insert(key.clone());
+    *LOCAL.lock().unwrap().entry(key.clone()).or_default() += 1;
     LocalIdentity(key)
 }
 
 impl Drop for LocalIdentity {
     fn drop(&mut self) {
-        LOCAL.lock().unwrap().remove(&self.0);
+        let mut listeners = LOCAL.lock().unwrap();
+        if let Some(count) = listeners.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                listeners.remove(&self.0);
+            }
+        }
     }
 }
 
@@ -51,7 +59,7 @@ pub(crate) fn registered(from: PeerIp, info: RegisterDtoV2) {
         message: MulticastMessageV2 {
             alias: info.alias,
             version: info.version,
-            device_model: None,
+            device_model: info.device_model,
             device_type: info.device_type,
             fingerprint: info.fingerprint,
             port: info.port,
@@ -77,19 +85,23 @@ fn peer_event(event: MulticastEvent, seen: &mut HashSet<String>) -> Option<Value
     if let (SocketAddr::V6(addr), Some(scope)) = (&mut source, scope_id) {
         addr.set_scope_id(scope);
     }
+    let icon = Icon::from_peer(
+        message.device_type.as_ref(),
+        message.device_model.as_deref(),
+    );
     let peer = peer_from_message(message, source).ok()?;
     let fingerprint = peer.fingerprint.to_ascii_uppercase();
     if peer.alias.len() > 256
         || fingerprint.len() != 64
         || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
-        || LOCAL.lock().unwrap().contains(&fingerprint)
+        || LOCAL.lock().unwrap().contains_key(&fingerprint)
         || !seen.insert(fingerprint.clone())
     {
         return None;
     }
     Some(
         json!({"type":"peer","alias":peer.alias,"endpoint":peer.endpoint,
-        "fingerprint":fingerprint,"mobile":peer.mobile}),
+        "fingerprint":fingerprint,"mobile":peer.mobile,"icon":icon}),
     )
 }
 
@@ -188,8 +200,11 @@ mod tests {
         let identity = local_identity(&"AB".repeat(32));
         assert!(peer_event(device.clone(), &mut seen).is_none());
         assert!(seen.is_empty());
+        let replacement = local_identity(&"ab".repeat(32));
         drop(identity);
-        assert!(peer_event(device, &mut seen).is_some());
+        assert!(peer_event(device.clone(), &mut seen).is_none());
+        drop(replacement);
+        assert_eq!(peer_event(device, &mut seen).unwrap()["icon"], "phone");
     }
 
     #[test]
@@ -206,7 +221,7 @@ mod tests {
                 alias: "手机".into(),
                 version: "2.2".into(),
                 device_type: Some(DeviceType::Mobile),
-                device_model: None,
+                device_model: Some("EasyLink Tablet".into()),
                 fingerprint: "CD".repeat(32),
                 port: 55111,
                 protocol: ProtocolType::Https,
@@ -224,6 +239,7 @@ mod tests {
         assert_eq!(value["alias"], "手机");
         assert_eq!(value["endpoint"], "[fe80::1%3]:55111");
         assert_eq!(value["mobile"], true);
+        assert_eq!(value["icon"], "tablet");
         assert!(peer_event(device("cd".repeat(32)), &mut seen).is_none());
     }
 

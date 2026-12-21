@@ -1,9 +1,11 @@
 //! LocalSend v2 HTTPS receiver. Only an explicit per-session approval opens a file.
-use crate::progress::Progress;
+use crate::{
+    device::{DeviceOptions, FileIdentity, Icon},
+    progress::Progress,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use bytes::Bytes;
 use localsend::{
-    crypto::cert::generate_self_signed,
     http::{
         server::{
             common::save::FileUploadTarget,
@@ -14,7 +16,7 @@ use localsend::{
         state::ClientInfo,
     },
     model::{
-        discovery::{DeviceType, ProtocolType, PROTOCOL_VERSION_V2},
+        discovery::{ProtocolType, PROTOCOL_VERSION_V2},
         transfer::FileDto,
     },
     multicast::{self, MulticastConfig, MulticastDevice},
@@ -45,37 +47,39 @@ const IDLE: Duration = Duration::from_secs(120);
 /// Runs until the controller drops its command sender or stops polling events.
 /// A new ephemeral device identity is generated for each listening session.
 pub async fn listen(alias: String, events: Events, commands: Commands) -> Result<()> {
+    listen_with_options(alias, DeviceOptions::default(), events, commands).await
+}
+
+pub(crate) async fn listen_with_options(
+    alias: String,
+    device: DeviceOptions,
+    events: Events,
+    commands: Commands,
+) -> Result<()> {
     ensure!(
         !alias.trim().is_empty() && alias.len() <= 256 && !alias.chars().any(char::is_control),
         "设备名称无效"
     );
-    let identity = tokio::task::spawn_blocking(generate_self_signed)
-        .await
-        .context("设备证书生成任务失败")?
-        .context("无法创建设备证书")?;
+    let icon = device.icon;
+    let mut identity = FileIdentity::resolve(device.identity).await?;
     if commands.is_closed() || events.is_closed() {
         return Ok(());
     }
     let _identity = crate::scan::local_identity(&identity.fingerprint);
     let (event_tx, event_rx) = mpsc::channel(32);
     let (stop_tx, stop_rx) = oneshot::channel();
-    let kind = if cfg!(any(target_os = "android", target_os = "ios")) {
-        DeviceType::Mobile
-    } else {
-        DeviceType::Desktop
-    };
     let info = ClientInfo {
         alias: alias.clone(),
-        device_type: Some(kind.clone()),
-        device_model: None,
+        device_type: Some(icon.kind()),
+        device_model: Some(icon.model()),
         version: PROTOCOL_VERSION_V2.into(),
         token: identity.fingerprint.clone(),
     };
     let server = start_with_port(
         0,
         Some(TlsConfig {
-            cert: identity.certificate_pem,
-            private_key: identity.private_key_pem,
+            cert: identity.certificate,
+            private_key: std::mem::take(&mut *identity.key),
         }),
         info,
         None,
@@ -90,12 +94,13 @@ pub async fn listen(alias: String, events: Events, commands: Commands) -> Result
     .await
     .context("无法启动 HTTPS 接收服务")?;
     let _ = events.send(json!({
-        "type":"listening", "port":server.port(), "fingerprint":identity.fingerprint
+        "type":"listening", "port":server.port(), "fingerprint":identity.fingerprint,
+        "icon":icon, "mobile":icon.mobile()
     }));
     let device = MulticastDevice {
         alias,
-        device_model: None,
-        device_type: Some(kind),
+        device_model: Some(icon.model()),
+        device_type: Some(icon.kind()),
         port: server.port(),
         version: PROTOCOL_VERSION_V2.into(),
         fingerprint: identity.fingerprint,
@@ -157,6 +162,7 @@ impl Pending {
         id: String,
         files: HashMap<String, FileDto>,
         alias: &str,
+        icon: Icon,
         fingerprint: String,
         decision: oneshot::Sender<Decision>,
         events: &Events,
@@ -176,7 +182,8 @@ impl Pending {
             .map(|(i, f)| (f.id, i))
             .collect();
         let _ = events.send(json!({
-            "type":"offer","id":id,"alias":alias,"files":list,"fingerprint":fingerprint
+            "type":"offer","id":id,"alias":alias,"files":list,"fingerprint":fingerprint,
+            "icon":icon,"mobile":icon.mobile()
         }));
         Self {
             id,
@@ -326,7 +333,8 @@ async fn serve(
                         let _ = decision_tx.send(Decision::Decline);
                         continue;
                     }
-                    pending = Some(Pending::show(session_id, files, alias, fingerprint, decision_tx, &events));
+                    let icon = Icon::from_peer(info.device_type.as_ref(), info.device_model.as_deref());
+                    pending = Some(Pending::show(session_id, files, alias, icon, fingerprint, decision_tx, &events));
                     deadline = Instant::now() + IDLE;
                 }
                 Some(Event::PrepareUploadAborted {session_id}) => {
@@ -635,7 +643,8 @@ mod tests {
         let (events, mut rx) = mpsc::unbounded_channel();
         let (tx, commands) = mpsc::unbounded_channel();
         let listener = tokio::spawn(listen("测试电脑".into(), events, commands));
-        let sender = tokio::task::spawn_blocking(generate_self_signed).await??;
+        let sender =
+            tokio::task::spawn_blocking(localsend::crypto::cert::generate_self_signed).await??;
         let ready = time::timeout(IDLE, rx.recv()).await?.unwrap();
         let port = ready["port"].as_u64().unwrap() as u16;
         let client = LsHttpClientV2::try_new(
@@ -649,7 +658,7 @@ mod tests {
                 alias: "测试手机".into(),
                 version: PROTOCOL_VERSION_V2.into(),
                 device_model: None,
-                device_type: Some(DeviceType::Mobile),
+                device_type: Some(localsend::model::discovery::DeviceType::Mobile),
                 fingerprint: sender.fingerprint.clone(),
                 port: 53317,
                 protocol: ProtocolType::Https,

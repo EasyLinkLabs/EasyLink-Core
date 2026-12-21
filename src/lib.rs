@@ -1,5 +1,6 @@
 //! EasyLink 局域网发现与 LocalSend v2 HTTPS 文件收发。接收须逐次确认。
 mod bridge;
+mod device;
 mod progress;
 pub mod receiver;
 mod scan;
@@ -117,3 +118,6 @@ pub fn preview_files(data: &[u8], available: u64) -> Result<OfferPreview, Previe
 
 #[cfg(test)]
 mod transfer_tests;
+
+#[cfg(test)]
+mod identity_tests;
