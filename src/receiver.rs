@@ -122,6 +122,30 @@ async fn announce(device: MulticastDevice, mut shutdown: oneshot::Receiver<()>) 
     if cfg!(test) {
         return; // Unit tests exercise HTTPS over loopback without announcing on the LAN.
     }
+    // The HTTPS listener and already approved files live independently of
+    // discovery. Rebind only the multicast sockets after a network outage.
+    let mut delay = 1u64;
+    loop {
+        let started = Instant::now();
+        if advertise_until_failure(device.clone(), &mut shutdown).await {
+            return;
+        }
+        if started.elapsed() >= Duration::from_secs(30) {
+            delay = 1;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => return,
+            _ = time::sleep(Duration::from_secs(delay)) => (),
+        }
+        delay = (delay * 2).min(30);
+    }
+}
+
+async fn advertise_until_failure(
+    device: MulticastDevice,
+    shutdown: &mut oneshot::Receiver<()>,
+) -> bool {
     let (event_tx, mut incoming) = mpsc::channel(16);
     let (stop, stopped) = oneshot::channel();
     let config = MulticastConfig {
@@ -133,21 +157,31 @@ async fn announce(device: MulticastDevice, mut shutdown: oneshot::Receiver<()>) 
         event_tx,
     };
     let Ok(listener) = multicast::start(config, stopped).await else {
-        return;
+        return false;
     };
     let repeat = async {
         loop {
+            // Upstream sends three announcements over 2.6s. Shorten the
+            // previous 4s silent gap without overlapping bursts.
             listener.announce().await;
-            time::sleep(Duration::from_secs(4)).await;
+            time::sleep(Duration::from_secs(2)).await;
         }
     };
-    tokio::select! {
-        _ = &mut shutdown => (),
-        _ = repeat => (),
-        _ = async { while let Some(event) = incoming.recv().await { crate::scan::observed(event); } } => (),
-    }
+    let stopped_by_user = tokio::select! {
+        biased;
+        _ = shutdown => true,
+        _ = repeat => false,
+        _ = async {
+            while let Some(event) = incoming.recv().await {
+                if matches!(event, multicast::MulticastEvent::SocketsFailed) {break;}
+                crate::scan::observed(event);
+            }
+        } => false,
+    };
     let _ = stop.send(());
+    drop(incoming);
     listener.wait_stopped().await;
+    stopped_by_user
 }
 
 struct Pending {
