@@ -19,3 +19,13 @@ fi
 git sparse-checkout set --cone packages/core
 git checkout --quiet --detach "$rev"
 test -f packages/core/Cargo.toml
+
+# Keep the pinned checkout pristine. Build the transport from a disposable
+# copy so re-running this script never stacks patches or alters upstream.
+cd ..
+mkdir -p .transport
+rm -rf .transport/src .transport/assets
+cp -R .upstream/packages/core/assets .transport/assets
+cp -R .upstream/packages/core/src .transport/src
+cp .upstream/packages/core/Cargo.toml .transport/Cargo.toml
+git apply --directory=.transport resume.patch

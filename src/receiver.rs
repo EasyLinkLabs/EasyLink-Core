@@ -185,6 +185,8 @@ async fn advertise_until_failure(
 }
 
 struct Pending {
+    candidates: Vec<FileDto>,
+    sender: String,
     id: String,
     indices: HashMap<String, usize>,
     total: u64,
@@ -210,6 +212,11 @@ impl Pending {
             .map(|f| json!({"name":f.file_name, "size":f.size}))
             .collect();
         let total = sorted.iter().map(|f| f.size).sum(); // checked by valid_offer
+        let candidates = sorted
+            .iter()
+            .filter(|f| crate::resume::eligible(f.size) && f.id.starts_with("el1-"))
+            .cloned()
+            .collect();
         let indices = sorted
             .into_iter()
             .enumerate()
@@ -221,6 +228,8 @@ impl Pending {
         }));
         Self {
             id,
+            candidates,
+            sender: fingerprint,
             indices,
             total,
             decision,
@@ -271,12 +280,53 @@ impl Pending {
         }
         let remaining = self.indices.len();
         let accepted = self.indices.keys().cloned().collect();
-        if self.decision.send(Decision::Accept(accepted)).is_err() {
+        let root = command["resumeRoot"].as_str().map(PathBuf::from);
+        let pin = command["receiverPin"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let plans = tokio::task::spawn_blocking(move || {
+            let mut plans = HashMap::new();
+            if let Some(root) =
+                root.filter(|p| p.is_absolute() && !pin.is_empty() && !self.candidates.is_empty())
+            {
+                if crate::resume::expire(&root).is_ok()
+                    && fs4::available_space(&root).unwrap_or(0) >= self.total.saturating_mul(2)
+                {
+                    let mut seen = std::collections::HashSet::new();
+                    for file in self.candidates {
+                        if let Ok(plan) =
+                            crate::resume::Plan::load(&root, &self.sender, &pin, &file)
+                        {
+                            if seen.insert(plan.data.clone()) {
+                                plans.insert(file.id, plan);
+                            }
+                        }
+                    }
+                }
+            }
+            plans
+        })
+        .await
+        .unwrap_or_default();
+        let decision = if plans.is_empty() {
+            Decision::Accept(accepted)
+        } else {
+            Decision::AcceptBlocks(
+                accepted,
+                plans
+                    .iter()
+                    .map(|(id, p)| (id.clone(), p.bits.clone()))
+                    .collect(),
+            )
+        };
+        if self.decision.send(decision).is_err() {
             error(events, &self.id, "发送方已断开连接");
             return None;
         }
         let progress = Progress::new(events, "receive", Some(&self.id), remaining, self.total);
         Some(Active {
+            plans,
             id: self.id,
             directory,
             remaining,
@@ -287,6 +337,7 @@ impl Pending {
 }
 
 struct Active {
+    plans: HashMap<String, crate::resume::Plan>,
     id: String,
     directory: PathBuf,
     remaining: usize,
@@ -318,7 +369,7 @@ async fn serve(
                 let Some(command) = command else {break Ok(())};
                 if command["action"] == "cancel" && active.as_ref().is_some_and(|a| command["id"] == a.id) {
                     if let Some(a) = active.take() {
-                        writes.shutdown().await;
+                        writes.shutdown().await;for p in a.plans.values(){p.remove();}
                         if !server.cancel_v2_session(&a.id).await {
                             // accept and cancel may arrive in one poll. Give the
                             // upstream prepare handler a turn to activate its slot.
@@ -383,13 +434,13 @@ async fn serve(
                     let (binary_tx, binary_rx) = mpsc::channel(16);
                     let (mut reply, result_rx) = oneshot::channel();
                     if target_tx.send(FileUploadTarget::Stream { binary_tx, result_rx }).is_ok() {
-                        let directory = a.directory.clone();
+                        let plan=a.plans.get(&file.id).cloned();let directory = a.directory.clone();
                         let report = a.progress.file(index,&file.file_name,file.size);
                         writes.spawn(async move {
                             let stage = tokio::select! {
                                 biased;
                                 _ = reply.closed() => Err(anyhow!("发送方已断开连接")),
-                                result = stage_file(&directory,&file,binary_rx,report) => result,
+                                result = async {match plan{Some(p)=>p.receive(&directory,&file,binary_rx,report).await,None=>stage_file(&directory,&file,binary_rx,report).await}} => result,
                             };
                             Completion {stage, name:file.file_name, index, reply}
                         });

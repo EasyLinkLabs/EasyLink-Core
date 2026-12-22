@@ -96,7 +96,11 @@ async fn open_selection(path: PathBuf) -> Result<(FileDto, File)> {
 
 fn selection_dto(name: &str, size: u64) -> FileDto {
     FileDto {
-        id: Uuid::new_v4().to_string(),
+        id: if crate::resume::eligible(size) {
+            format!("el1-{}", Uuid::new_v4())
+        } else {
+            Uuid::new_v4().to_string()
+        },
         file_name: filename::normalize(name),
         size,
         file_type: "application/octet-stream".to_owned(),
@@ -274,7 +278,11 @@ pub(crate) async fn send_cancellable(
         let mut report=progress.file(index,&dto.file_name,dto.size);
         Some(async move {
             let mut file=file;
-            let mut high=0u64;
+            let bits=crate::resume::parse(token,dto.size)?;
+ let reused=crate::resume::reused(&bits,dto.size);
+ if !bits.is_empty(){let _=events.send(json!({"type":"resumable","bytes":reused,"index":index}));}
+ if reused>0{report(reused as usize);}
+ let mut high=reused;
             for attempt in 0..=3 {
                 ensure!(!cancel.is_cancelled(),"已取消发送");
                 let _=events.send(json!({"type":"sending","name":dto.file_name,"index":index,"attempt":attempt}));
@@ -285,8 +293,8 @@ pub(crate) async fn send_cancellable(
                 let (heartbeat,mut activity)=watch::channel(Instant::now());
                 let counter=std::sync::Arc::new(std::sync::atomic::AtomicU64::new(high));
                 let latest=counter.clone();
-                let mut pos=0;
-                let body=Body::wrap_stream(chunks(input,dto.size).inspect_ok(move |data|{
+                let mut pos=reused;
+                let body=Body::wrap_stream(crate::resume::body(input,dto.size,bits.clone()).inspect_ok(move |data|{
                     pos+=data.len() as u64;
                     latest.fetch_max(pos,std::sync::atomic::Ordering::Relaxed);
                     heartbeat.send_replace(Instant::now());

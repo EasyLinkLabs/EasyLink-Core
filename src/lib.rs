@@ -3,6 +3,7 @@ mod bridge;
 mod device;
 mod progress;
 pub mod receiver;
+mod resume;
 mod scan;
 pub mod sender;
 mod verify;

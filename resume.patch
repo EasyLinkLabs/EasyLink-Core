@@ -1,0 +1,49 @@
+--- a/src/http/server/v2.rs
++++ b/src/http/server/v2.rs
+@@ -151,6 +151,10 @@
+     /// An empty set responds with 204 (no file transfer needed).
+     Accept(HashSet<String>),
+ 
++    /// EasyLink: opt in for application-verified sparse stream bodies only.
++    /// The bitmap never replaces the random single-use upload token.
++    AcceptBlocks(HashSet<String>, HashMap<String, String>),
++
+     /// Decline the request (403).
+     Decline,
+ }
+@@ -335,7 +339,12 @@
+         }
+     };
+ 
++    let mut blocks = HashMap::new();
+     let accepted_ids = match decision {
++        PrepareUploadDecisionV2::AcceptBlocks(ids, hints) => {
++            blocks = hints;
++            ids
++        }
+         PrepareUploadDecisionV2::Decline => {
+             pending_guard.clear().await;
+             return Err(AppError::Message(
+@@ -353,7 +362,10 @@
+         .map(|(id, dto)| {
+             let file = SessionFileV2 {
+                 dto,
+-                token: Uuid::new_v4().to_string(),
++                token: match blocks.get(&id) {
++                    Some(bits) => format!("el1.{bits}.{}", Uuid::new_v4()),
++                    None => Uuid::new_v4().to_string(),
++                },
+                 status: FileStatusV2::Pending,
+                 attempts: 0,
+             };
+@@ -439,7 +451,9 @@
+     let mut upload_guard = UploadGuard::new(v2.clone(), session_id.clone(), file_id.clone());
+ 
+     let file_size = file_dto.size;
+-    let expected_sha256 = match v2.verify_checksums {
++    // A sparse HTTP body omits blocks already present. EasyLink verifies
++    // the reconstructed full file before responding on result_rx.
++    let expected_sha256 = match v2.verify_checksums && !token.starts_with("el1.") {
+         true => file_dto.sha256.clone(),
+         false => None,
+     };
