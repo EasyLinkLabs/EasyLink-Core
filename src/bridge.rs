@@ -128,7 +128,8 @@ async fn run(
                 result = &mut operation => result?,
                 paused = async {
                     while let Some(command) = commands.recv().await {
-                        if command["action"] == "pause" { return true; } if command["action"] == "cancel" { break; }
+                        if command["action"] == "pause" { return true; }
+                        if command["action"] == "cancel" { break; }
                     } false
                 } => {
                     cancel.cancel();

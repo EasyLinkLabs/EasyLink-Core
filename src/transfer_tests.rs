@@ -274,3 +274,75 @@ async fn oversized_offer_declined_before_any_bytes_are_uploaded() -> Result<()> 
     assert_eq!(std::fs::read_dir(destination.path())?.count(), 0);
     receiver.stop().await
 }
+
+#[tokio::test]
+async fn recover_interrupted_and_corrupt_blocks_over_https() -> Result<()> {
+    use crate::resume::{Plan, BLOCK};
+    use sha2::{Digest, Sha256};
+    use std::io::{Seek, Write};
+    let root = tempfile::tempdir()?;
+    let destination = tempfile::tempdir()?;
+    let src = tempfile::tempdir()?;
+    let path = src.path().join("movie.bin");
+    let block = BLOCK as usize;
+    let mut payload = vec![23u8; 2 * block + 19];
+    payload[block..].fill(19);
+    std::fs::write(&path, &payload)?;
+    let mut inbox = Inbox::start().await?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let send = inbox.send_files(vec![path], tx, CancellationToken::new());
+    let offer = inbox.next().await?;
+    let sender = offer["fingerprint"].as_str().unwrap();
+    let mut file = FileDto {
+        id: "el1-previous".into(),
+        file_name: "movie.bin".into(),
+        size: payload.len() as u64,
+        file_type: "application/octet-stream".into(),
+        sha256: Some(
+            Sha256::digest(&payload)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        ),
+        metadata: None,
+        preview: None,
+    };
+    let load = |sender: &str, pin: &str, f: &FileDto| Plan::load(root.path(), sender, pin, f);
+    let p = load(sender, &inbox.pin, &file)?;
+    let (chunks, body) = mpsc::channel(1);
+    chunks
+        .send(bytes::Bytes::copy_from_slice(&payload[..2 * block]))
+        .await?;
+    drop(chunks);
+    assert!(p
+        .receive(destination.path(), &file, body, |_| {})
+        .await
+        .is_err());
+    assert_eq!(destination.path().read_dir()?.count(), 0);
+    assert_eq!(load(sender, &inbox.pin, &file)?.bits, "110");
+    assert_eq!(load("other", &inbox.pin, &file)?.bits, "000");
+    assert_eq!(load(sender, "other", &file)?.bits, "000");
+    let original = file.sha256.replace("0".repeat(64));
+    assert_eq!(load(sender, &inbox.pin, &file)?.bits, "000");
+    file.sha256 = original;
+    let mut handle = std::fs::OpenOptions::new().write(true).open(&p.data)?;
+    handle.seek(std::io::SeekFrom::Start(BLOCK + 6))?;
+    handle.write_all(&[7])?;
+    drop(handle);
+    assert_eq!(load(sender, &inbox.pin, &file)?.bits, "100");
+    inbox.commands.send(json!({"action":"accept","id":offer["id"],"directory":destination.path(),"resumeRoot":root.path(),"receiverPin":inbox.pin}))?;
+    timeout(WAIT, send).await???;
+    let mut reused = None;
+    while let Ok(e) = rx.try_recv() {
+        if e["type"] == "resumable" {
+            reused = e["bytes"].as_u64()
+        }
+    }
+    assert_eq!(reused, Some(BLOCK));
+    assert_eq!(
+        std::fs::read(destination.path().join("movie.bin"))?,
+        payload
+    );
+    assert_eq!(root.path().read_dir()?.count(), 0);
+    inbox.stop().await
+}

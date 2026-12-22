@@ -248,3 +248,63 @@ impl Plan {
 fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
     bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::TryStreamExt;
+    #[test]
+    fn legacy_and_invalid_tokens() {
+        assert!(parse("legacy", BLOCK).unwrap().is_empty());
+        for bits in ["", "0", "10X", "0000"] {
+            assert!(parse(&format!("el1.{bits}.{}", uuid::Uuid::new_v4()), BLOCK * 3).is_err());
+        }
+        assert!(parse("el1.101.bad", BLOCK * 3).is_err());
+    }
+    #[tokio::test]
+    async fn sparse_body_skips_tail_and_keeps_middle() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("data");
+        let mut f = tokio::fs::File::create(&path).await?;
+        f.set_len(2 * BLOCK + 5).await?;
+        f.seek(SeekFrom::Start(BLOCK)).await?;
+        f.write_all(b"middle").await?;
+        f.flush().await?;
+        drop(f);
+        let bits = parse(&format!("el1.101.{}", uuid::Uuid::new_v4()), BLOCK * 2 + 5)?;
+        assert_eq!(reused(&bits, 2 * BLOCK + 5), BLOCK + 5);
+        let frames = body(tokio::fs::File::open(path).await?, 2 * BLOCK + 5, bits)
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(frames.iter().map(Bytes::len).sum::<usize>(), BLOCK as usize);
+        assert_eq!(&frames[0][..6], b"middle");
+        Ok(())
+    }
+    #[tokio::test]
+    async fn mismatch_never_publishes_or_keeps_poisoned_blocks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = tempfile::tempdir()?;
+        let file = FileDto {
+            id: "el1-test".into(),
+            file_name: "x".into(),
+            size: BLOCK,
+            file_type: "application/octet-stream".into(),
+            sha256: Some("0".repeat(64)),
+            metadata: None,
+            preview: None,
+        };
+        let p = Plan::load(root.path(), "a", "b", &file)?;
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(Bytes::from(vec![1; BLOCK as usize])).await?;
+        drop(tx);
+        assert!(p
+            .receive(target.path(), &file, rx, |_| {})
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("校验"));
+        assert_eq!(root.path().read_dir()?.count(), 0);
+        assert_eq!(target.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+}
