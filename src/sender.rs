@@ -49,6 +49,32 @@ async fn open_selection(path: PathBuf) -> Result<(FileDto, File)> {
         !name.starts_with(".easylink-part-") && filename::is_valid(name, Rules::Universal),
         "文件名不适用于其他系统，请重命名后再试"
     );
+    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+    if path.starts_with("/proc/self/fd") {
+        use std::os::unix::fs::MetadataExt;
+        let parts: Vec<_> = path.iter().collect();
+        ensure!(parts.len() == 9, "文件引用无效");
+        let number = |i: usize| {
+            parts[i]
+                .to_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .context("文件引用无效")
+        };
+        let fd = number(4)?;
+        ensure!(fd > 2 && fd <= i32::MAX as u64, "文件引用无效");
+        let file = File::open(format!("/proc/self/fd/{fd}"))
+            .await
+            .context("无法重新读取所选文件")?;
+        let meta = file.metadata().await?;
+        ensure!(
+            meta.is_file()
+                && meta.dev() == number(5)?
+                && meta.ino() == number(6)?
+                && meta.len() == number(7)?,
+            "文件读取失败或已更改，请重新选择"
+        );
+        return Ok((selection_dto(name, meta.len()), file));
+    }
     ensure!(
         tokio::fs::symlink_metadata(&path)
             .await
@@ -65,7 +91,11 @@ async fn open_selection(path: PathBuf) -> Result<(FileDto, File)> {
         .map_err(|_| anyhow!("无法读取文件信息"))?;
     ensure!(meta.is_file(), "只支持普通文件");
     let size = meta.len();
-    let dto = FileDto {
+    Ok((selection_dto(name, size), file))
+}
+
+fn selection_dto(name: &str, size: u64) -> FileDto {
+    FileDto {
         id: Uuid::new_v4().to_string(),
         file_name: filename::normalize(name),
         size,
@@ -73,8 +103,7 @@ async fn open_selection(path: PathBuf) -> Result<(FileDto, File)> {
         sha256: None,
         metadata: None,
         preview: None,
-    };
-    Ok((dto, file))
+    }
 }
 
 async fn hash_selection(
@@ -287,6 +316,26 @@ pub(crate) async fn send_cancellable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn direct_descriptor_is_pinned_and_not_copied() -> Result<()> {
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+        let file = tempfile::tempfile()?;
+        file.set_len(5u64 << 30)?;
+        let m = file.metadata()?;
+        let key = format!(
+            "/proc/self/fd/{}/{}/{}/{}/movie.mp4",
+            file.as_raw_fd(),
+            m.dev(),
+            m.ino(),
+            m.len()
+        );
+        assert_eq!(open_selection(key.clone().into()).await?.0.size, 5u64 << 30);
+        file.set_len(4)?;
+        assert!(open_selection(key.into()).await.is_err());
+        Ok(())
+    }
 
     #[test]
     fn receiver_text_is_never_forwarded_to_the_ui() {
