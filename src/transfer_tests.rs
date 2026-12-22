@@ -128,7 +128,8 @@ async fn duplicate_names_roundtrip_with_independent_indices_and_acks() -> Result
         .collect();
     assert_eq!(saved.len(), 2);
     assert_ne!(saved[0]["index"], saved[1]["index"]);
-    for (i, item) in saved.iter().enumerate() {
+    for item in &saved {
+        let i = usize::from(offer["files"][item["index"].as_u64().unwrap() as usize]["size"] == 0);
         assert_eq!(std::fs::read(item["path"].as_str().unwrap())?, payloads[i]);
         assert_eq!(
             offer["files"][item["index"].as_u64().unwrap() as usize]["size"],
@@ -140,11 +141,12 @@ async fn duplicate_names_roundtrip_with_independent_indices_and_acks() -> Result
     while let Ok(event) = rx.try_recv() {
         outgoing.push(event);
     }
-    let confirmed: Vec<_> = outgoing
+    let mut confirmed: Vec<_> = outgoing
         .iter()
         .filter(|e| e["type"] == "sent")
         .map(|e| e["index"].as_u64().unwrap())
         .collect();
+    confirmed.sort_unstable();
     assert_eq!(confirmed, vec![0, 1]);
     phases(&outgoing, "hash", 300_000);
     phases(&outgoing, "send", 300_000);

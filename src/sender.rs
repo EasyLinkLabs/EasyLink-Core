@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use bytes::Bytes;
-use futures_util::{stream, Stream, TryStreamExt};
+use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use localsend::http::client::{ClientError, LsHttpClientV2};
 use localsend::http::dto_v2::{PrepareUploadRequestDtoV2, RegisterDtoV2};
 use localsend::model::discovery::{ProtocolType::Https, PROTOCOL_VERSION_V2};
@@ -261,53 +261,92 @@ pub(crate) async fn send_cancellable(
         .map(|(dto, _)| dto.size)
         .sum();
     let progress = Progress::new(&events, "send", None, total, accepted_bytes);
-    let mut sent = 0;
-    for (index, (dto, file)) in selections.into_iter().enumerate() {
-        let Some(token) = session.files.get(&dto.id).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let _ = events.send(json!({"type":"sending", "name":dto.file_name, "index":index}));
-        let mut report = progress.file(index, &dto.file_name, dto.size);
-        let (heartbeat, mut activity) = watch::channel(Instant::now());
-        let body = Body::wrap_stream(chunks(file, dto.size).inspect_ok(move |data| {
-            report(data.len());
-            heartbeat.send_replace(Instant::now());
-        }));
-        let upload = client.upload(
-            Https,
-            &host,
-            port,
-            None,
-            &session.session_id,
-            &dto.id,
-            token,
-            body,
-            cancel.clone(),
-        );
-        tokio::pin!(upload);
-        // Timeout a stalled request, not the whole transfer. The final response
-        // is also covered, even after reqwest has finished reading the body.
-        let result = loop {
-            let until = *activity.borrow_and_update() + Duration::from_secs(120);
-            tokio::select! {
-                result = &mut upload => break result.map_err(public_error),
-                _ = tokio::time::sleep_until(until) => {
-                    if *activity.borrow() + Duration::from_secs(120) <= Instant::now() {
-                        break Err(anyhow!("发送超时，请检查网络连接"));
+    // Keep at most two bodies in flight on a single certificate-pinned client.
+    // Drain responses even after a file error: a concurrent peer may already
+    // have committed another file and its acknowledgement must not be lost.
+    let queue = selections.into_iter().enumerate().filter_map(|(index, (dto,file))|{
+        let token=session.files.get(&dto.id).filter(|s|!s.is_empty())?;
+        let client=&client;
+        let host=&host;
+        let sid=&session.session_id;
+        let events=&events;
+        let cancel=cancel.clone();
+        let mut report=progress.file(index,&dto.file_name,dto.size);
+        Some(async move {
+            let mut file=file;
+            let mut high=0u64;
+            for attempt in 0..=3 {
+                ensure!(!cancel.is_cancelled(),"已取消发送");
+                let _=events.send(json!({"type":"sending","name":dto.file_name,"index":index,"attempt":attempt}));
+                // The pinned file stays open across retries. A cloned handle shares
+                // its offset, so rewind only after the previous request is done.
+                file.rewind().await.context("无法重新读取所选文件")?;
+                let input=file.try_clone().await.context("无法重新读取所选文件")?;
+                let (heartbeat,mut activity)=watch::channel(Instant::now());
+                let counter=std::sync::Arc::new(std::sync::atomic::AtomicU64::new(high));
+                let latest=counter.clone();
+                let mut pos=0;
+                let body=Body::wrap_stream(chunks(input,dto.size).inspect_ok(move |data|{
+                    pos+=data.len() as u64;
+                    latest.fetch_max(pos,std::sync::atomic::Ordering::Relaxed);
+                    heartbeat.send_replace(Instant::now());
+                }));
+                let upload=client.upload(Https,host,port,None,sid,&dto.id,token,body,cancel.clone());
+                tokio::pin!(upload);
+                let mut open=true;
+                let result=loop {
+                    let now=counter.load(std::sync::atomic::Ordering::Relaxed);
+                    if now>high { report((now-high) as usize);high=now; }
+                    let until=*activity.borrow_and_update()+Duration::from_secs(120);
+                    tokio::select!{
+                        res=&mut upload=>break res,
+                        changed=activity.changed(),if open=>open=changed.is_ok(),
+                        _=tokio::time::sleep_until(until)=>anyhow::bail!("发送超时，请检查网络连接"),
+                    }
+                };
+                match result {
+                    Ok(())=>{
+                        if high<dto.size {report((dto.size-high) as usize);}
+                        let _=events.send(json!({"type":"sent","name":dto.file_name,"index":index}));
+                        return Ok(());
+                    }
+                    Err(err)=>{
+                        // Never retry an ambiguous POST after a lost acknowledgement.
+                        let retry=match &err {
+                            ClientError::StatusCode(s)=>s.status==422 && attempt<2,
+                            ClientError::Reqwest(e)=>e.is_connect() && attempt<3,
+                            _=>false,
+                        };
+                        if !retry {return Err(public_error(err));}
+                        tokio::select!{
+                            _=cancel.cancelled()=>anyhow::bail!("已取消发送"),
+                            _=tokio::time::sleep(Duration::from_secs([1,3,10][attempt]))=>{}
+                        }
                     }
                 }
             }
-        };
-        if let Err(error) = result {
-            let _ = timeout(
-                Duration::from_secs(3),
-                client.cancel(Https, &host, port, &session.session_id),
-            )
-            .await;
-            return Err(error);
+            unreachable!()
+        })
+    });
+    let results = stream::iter(queue).buffer_unordered(2);
+    tokio::pin!(results);
+    let mut sent = 0;
+    let mut failure = None;
+    while let Some(result) = results.next().await {
+        match result {
+            Ok(()) => sent += 1,
+            Err(e) => {
+                failure.get_or_insert(e);
+            }
         }
-        sent += 1;
-        let _ = events.send(json!({"type":"sent", "name":dto.file_name,"index":index}));
+    }
+    if let Some(error) = failure {
+        let _ = timeout(
+            Duration::from_secs(3),
+            client.cancel(Https, &host, port, &session.session_id),
+        )
+        .await;
+        return Err(error);
     }
     ensure!(sent == total, "对方只接收了 {sent}/{total} 个文件");
     Ok(())
