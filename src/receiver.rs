@@ -285,13 +285,19 @@ impl Pending {
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        let destination = directory.clone();
         let plans = tokio::task::spawn_blocking(move || {
             let mut plans = HashMap::new();
             if let Some(root) =
                 root.filter(|p| p.is_absolute() && !pin.is_empty() && !self.candidates.is_empty())
             {
                 if crate::resume::expire(&root).is_ok()
-                    && fs4::available_space(&root).unwrap_or(0) >= self.total.saturating_mul(2)
+                    && fs4::available_space(&root).unwrap_or(0)
+                        >= if crate::resume::same_volume(&root, &destination) {
+                            self.total
+                        } else {
+                            self.total.saturating_mul(2)
+                        }
                 {
                     let mut seen = std::collections::HashSet::new();
                     for file in self.candidates {

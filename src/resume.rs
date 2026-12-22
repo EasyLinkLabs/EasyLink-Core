@@ -15,6 +15,15 @@ use tokio::{
     sync::mpsc,
 };
 
+#[cfg(unix)]
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((a.metadata(),b.metadata()),(Ok(x),Ok(y)) if x.dev()==y.dev())
+}
+#[cfg(not(unix))]
+pub fn same_volume(_a: &Path, _b: &Path) -> bool {
+    false
+}
 pub const BLOCK: u64 = 8 << 20;
 const BUFFER: usize = 256 << 10;
 pub fn eligible(size: u64) -> bool {
@@ -216,6 +225,7 @@ impl Plan {
             .prefix(".easylink-part-")
             .tempfile_in(dir)?
             .into_parts();
+        let local = same_volume(&self.data, dir);
         let mut output = tokio::fs::File::from_std(handle);
         let mut digest = Sha256::new();
         let mut buf = vec![0; BUFFER];
@@ -227,7 +237,9 @@ impl Plan {
             }
             size += n as u64;
             digest.update(&buf[..n]);
-            output.write_all(&buf[..n]).await?;
+            if !local {
+                output.write_all(&buf[..n]).await?;
+            }
         }
         drop(input);
         if size != file.size
@@ -239,8 +251,16 @@ impl Plan {
             self.remove();
             anyhow::bail!("文件校验失败，请重新发送")
         }
-        output.flush().await?;
-        output.sync_all().await?;
+        // Prefer moving the verified private file over our own empty staging
+        // file. The final name is still committed with persist_noclobber.
+        // Do not await between moving and returning ownership of the TempPath.
+        if local {
+            drop(output);
+            std::fs::rename(&self.data, &temp)?;
+        } else {
+            output.flush().await?;
+            output.sync_all().await?;
+        }
         self.remove();
         Ok(temp)
     }
