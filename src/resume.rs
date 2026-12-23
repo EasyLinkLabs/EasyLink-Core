@@ -78,13 +78,60 @@ pub fn body(
         },
     )
 }
+// The receiver explicitly opts in via the upload token. Hash even skipped
+// blocks so stale checkpoints can never produce a mixed committed file.
+pub fn stream_body(
+    file: tokio::fs::File,
+    size: u64,
+    bits: Vec<u8>,
+) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> {
+    futures_util::stream::try_unfold(
+        (file, 0u64, Sha256::new(), bits),
+        move |(mut file, mut pos, mut hash, bits)| async move {
+            loop {
+                let skip = bits.get((pos / BLOCK) as usize) == Some(&b'1');
+                if pos > size {
+                    return Ok(None);
+                }
+                if pos == size {
+                    return Ok(Some((
+                        Bytes::copy_from_slice(&hash.finalize_reset()),
+                        (file, size + 1, hash, bits),
+                    )));
+                }
+                let n = (size - pos).min(BUFFER as u64) as usize;
+                let mut buf = vec![0; n];
+                file.read_exact(&mut buf).await?;
+                hash.update(&buf);
+                if skip {
+                    pos += n as u64;
+                    continue;
+                }
+                return Ok(Some((Bytes::from(buf), (file, pos + n as u64, hash, bits))));
+            }
+        },
+    )
+}
+pub fn streamed(file: &FileDto) -> bool {
+    file.id.starts_with("el2-") && file.sha256.is_none() && eligible(file.size)
+}
+pub async fn trailer(chunk: Bytes, rx: &mut mpsc::Receiver<Bytes>) -> Result<String> {
+    ensure!(chunk.len() <= 32, "invalid trailer");
+    let mut bytes = chunk.to_vec();
+    while let Some(next) = tokio::time::timeout(Duration::from_secs(120), rx.recv()).await? {
+        ensure!(next.len() <= 32 - bytes.len(), "invalid trailer");
+        bytes.extend_from_slice(&next);
+    }
+    ensure!(bytes.len() == 32, "missing checksum");
+    Ok(hex_digest(bytes))
+}
 #[derive(Clone)]
 pub struct Plan {
     pub data: PathBuf,
     map: PathBuf,
     pub bits: String,
 }
-pub fn expire(root: &Path) -> Result<()> {
+pub fn expire(root: &Path, hours: u64) -> Result<()> {
     fs::create_dir_all(root)?;
     for entry in fs::read_dir(root)?.flatten() {
         let path = entry.path();
@@ -98,7 +145,7 @@ pub fn expire(root: &Path) -> Result<()> {
             )
             && entry.file_type()?.is_file()
             && entry.metadata()?.modified()?.elapsed().unwrap_or_default()
-                > Duration::from_secs(86400)
+                > Duration::from_secs(hours * 3600)
         {
             let _ = fs::remove_file(path);
         }
@@ -109,14 +156,18 @@ impl Plan {
     pub fn load(root: &Path, sender: &str, receiver: &str, file: &FileDto) -> Result<Self> {
         ensure!(
             eligible(file.size)
-                && file.id.starts_with("el1-")
+                && (file.id.starts_with("el1-") || streamed(file))
                 && !sender.is_empty()
                 && !receiver.is_empty(),
             "unsupported"
         );
-        let hash = file.sha256.as_ref().context("no digest")?;
+        let hash = if streamed(file) {
+            "stream-v2"
+        } else {
+            file.sha256.as_deref().context("no digest")?
+        };
         ensure!(
-            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            streamed(file) || hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid digest"
         );
         let key = hex_digest(Sha256::digest(serde_json::to_vec(&(
@@ -211,13 +262,18 @@ impl Plan {
             map.flush().await?;
             map.sync_data().await?;
         }
-        ensure!(
-            chunk.is_empty()
-                && tokio::time::timeout(Duration::from_secs(120), rx.recv())
-                    .await?
-                    .is_none(),
-            "收到的数据超过声明大小"
-        );
+        let expected = if streamed(file) {
+            trailer(chunk, &mut rx).await?
+        } else {
+            ensure!(
+                chunk.is_empty()
+                    && tokio::time::timeout(Duration::from_secs(120), rx.recv())
+                        .await?
+                        .is_none(),
+                "收到的数据超过声明大小"
+            );
+            file.sha256.clone().context("no digest")?
+        };
         drop(data);
         drop(map);
         let mut input = tokio::fs::File::open(&self.data).await?;
@@ -225,7 +281,7 @@ impl Plan {
             .prefix(".easylink-part-")
             .tempfile_in(dir)?
             .into_parts();
-        let local = same_volume(&self.data, dir);
+        let local = cfg!(windows) || same_volume(&self.data, dir);
         let mut output = tokio::fs::File::from_std(handle);
         let mut digest = Sha256::new();
         let mut buf = vec![0; BUFFER];
@@ -242,12 +298,7 @@ impl Plan {
             }
         }
         drop(input);
-        if size != file.size
-            || !file
-                .sha256
-                .as_ref()
-                .is_some_and(|h| h.eq_ignore_ascii_case(&hex_digest(digest.finalize())))
-        {
+        if size != file.size || !expected.eq_ignore_ascii_case(&hex_digest(digest.finalize())) {
             self.remove();
             anyhow::bail!("文件校验失败，请重新发送")
         }
@@ -256,7 +307,18 @@ impl Plan {
         // Do not await between moving and returning ownership of the TempPath.
         if local {
             drop(output);
-            std::fs::rename(&self.data, &temp)?;
+            if let Err(err) = std::fs::rename(&self.data, &temp) {
+                if err.kind() != std::io::ErrorKind::CrossesDevices {
+                    return Err(err.into());
+                }
+                tokio::fs::copy(&self.data, &temp).await?;
+                tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&temp)
+                    .await?
+                    .sync_all()
+                    .await?;
+            }
         } else {
             output.flush().await?;
             output.sync_all().await?;

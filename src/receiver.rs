@@ -71,7 +71,7 @@ pub(crate) async fn listen_with_options(
     let info = ClientInfo {
         alias: alias.clone(),
         device_type: Some(icon.kind()),
-        device_model: Some(icon.model()),
+        device_model: Some(format!("{} EL2", icon.model())),
         version: PROTOCOL_VERSION_V2.into(),
         token: identity.fingerprint.clone(),
     };
@@ -99,7 +99,7 @@ pub(crate) async fn listen_with_options(
     }));
     let device = MulticastDevice {
         alias,
-        device_model: Some(icon.model()),
+        device_model: Some(format!("{} EL2", icon.model())),
         device_type: Some(icon.kind()),
         port: server.port(),
         version: PROTOCOL_VERSION_V2.into(),
@@ -214,7 +214,10 @@ impl Pending {
         let total = sorted.iter().map(|f| f.size).sum(); // checked by valid_offer
         let candidates = sorted
             .iter()
-            .filter(|f| crate::resume::eligible(f.size) && f.id.starts_with("el1-"))
+            .filter(|f| {
+                crate::resume::eligible(f.size)
+                    && (f.id.starts_with("el1-") || crate::resume::streamed(f))
+            })
             .cloned()
             .collect();
         let indices = sorted
@@ -285,13 +288,23 @@ impl Pending {
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        let hours = command["retentionHours"]
+            .as_u64()
+            .filter(|h| matches!(h, 1 | 6 | 24 | 72 | 168))
+            .unwrap_or(24);
+        let streaming: Vec<_> = self
+            .candidates
+            .iter()
+            .filter(|f| crate::resume::streamed(f))
+            .map(|f| f.id.clone())
+            .collect();
         let destination = directory.clone();
         let plans = tokio::task::spawn_blocking(move || {
             let mut plans = HashMap::new();
             if let Some(root) =
                 root.filter(|p| p.is_absolute() && !pin.is_empty() && !self.candidates.is_empty())
             {
-                if crate::resume::expire(&root).is_ok()
+                if crate::resume::expire(&root, hours).is_ok()
                     && fs4::available_space(&root).unwrap_or(0)
                         >= if crate::resume::same_volume(&root, &destination) {
                             self.total
@@ -315,16 +328,17 @@ impl Pending {
         })
         .await
         .unwrap_or_default();
-        let decision = if plans.is_empty() {
+        let mut hints: HashMap<_, _> = plans
+            .iter()
+            .map(|(id, p)| (id.clone(), p.bits.clone()))
+            .collect();
+        for id in streaming {
+            hints.entry(id).or_default().insert(0, 's');
+        }
+        let decision = if hints.is_empty() {
             Decision::Accept(accepted)
         } else {
-            Decision::AcceptBlocks(
-                accepted,
-                plans
-                    .iter()
-                    .map(|(id, p)| (id.clone(), p.bits.clone()))
-                    .collect(),
-            )
+            Decision::AcceptBlocks(accepted, hints)
         };
         if self.decision.send(decision).is_err() {
             error(events, &self.id, "发送方已断开连接");
@@ -541,14 +555,19 @@ async fn stage_file(
     let mut writer = BufWriter::with_capacity(512 * 1024, tokio::fs::File::from_std(handle));
     let mut remaining = file.size;
     let mut digest = Sha256::new();
-    while let Some(chunk) = time::timeout(IDLE, chunks.recv())
+    let streamed = crate::resume::streamed(file);
+    let mut tail = Bytes::new();
+    while let Some(mut chunk) = time::timeout(IDLE, chunks.recv())
         .await
         .context("接收文件超时")?
     {
+        if streamed && chunk.len() as u64 > remaining {
+            tail = chunk.split_off(remaining as usize);
+        }
         remaining = remaining
             .checked_sub(chunk.len() as u64)
             .context("收到的数据超过声明大小")?;
-        if file.sha256.is_some() {
+        if streamed || file.sha256.is_some() {
             digest.update(&chunk);
         }
         writer
@@ -556,9 +575,17 @@ async fn stage_file(
             .await
             .context("无法写入文件，请确认剩余空间")?;
         report(chunk.len());
+        if streamed && remaining == 0 {
+            break;
+        }
     }
     ensure!(remaining == 0, "文件接收不完整");
-    if let Some(expected) = &file.sha256 {
+    let expected = if streamed {
+        Some(crate::resume::trailer(tail, &mut chunks).await?)
+    } else {
+        file.sha256.clone()
+    };
+    if let Some(expected) = expected {
         let actual = digest
             .finalize()
             .iter()

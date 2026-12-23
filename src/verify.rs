@@ -103,7 +103,7 @@ fn checked_peer(endpoint: SocketAddr, fingerprint: &str, info: InfoResponseDtoV2
     let icon =
         crate::device::Icon::from_peer(info.device_type.as_ref(), info.device_model.as_deref());
     Ok(json!({"type":"peer","alias":info.alias,"endpoint":endpoint,
-        "fingerprint":fingerprint.to_ascii_uppercase(),"mobile":icon.mobile(),"icon":icon}))
+        "fingerprint":fingerprint.to_ascii_uppercase(),"mobile":icon.mobile(),"icon":icon,"streaming":info.device_model.as_deref().is_some_and(|m|m.ends_with(" EL2"))}))
 }
 
 async fn request(

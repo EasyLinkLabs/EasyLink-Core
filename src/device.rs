@@ -60,7 +60,7 @@ impl Icon {
     }
 
     pub fn from_peer(kind: Option<&DeviceType>, model: Option<&str>) -> Self {
-        match (kind, model) {
+        match (kind, model.map(|m| m.trim_end_matches(" EL2"))) {
             (Some(DeviceType::Mobile), Some("EasyLink Tablet")) => Self::Tablet,
             (Some(DeviceType::Mobile), _) => Self::Phone,
             (Some(DeviceType::Desktop), Some("EasyLink Laptop")) => Self::Laptop,

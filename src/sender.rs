@@ -169,6 +169,7 @@ pub async fn send(
         files,
         events,
         CancellationToken::new(),
+        false,
     )
     .await
 }
@@ -180,6 +181,7 @@ pub(crate) async fn send_cancellable(
     files: Vec<PathBuf>,
     events: UnboundedSender<Value>,
     cancel: CancellationToken,
+    streaming: bool,
 ) -> Result<()> {
     ensure!(!files.is_empty(), "请先选择文件");
     ensure!(files.len() <= 512, "每次最多发送 512 个文件，请分批选择");
@@ -204,7 +206,10 @@ pub(crate) async fn send_cancellable(
         let mut selections = Vec::with_capacity(files.len());
         let mut bytes = 0u64;
         for path in files {
-            let selection = open_selection(path).await?;
+            let mut selection = open_selection(path).await?;
+            if streaming && crate::resume::eligible(selection.0.size) {
+                selection.0.id = format!("el2-{}", Uuid::new_v4());
+            }
             bytes = bytes
                 .checked_add(selection.0.size)
                 .context("所选文件过大")?;
@@ -213,6 +218,9 @@ pub(crate) async fn send_cancellable(
         }
         let hash = Progress::new(&events, "hash", None, selections.len(), bytes);
         for (index, (dto, file)) in selections.iter_mut().enumerate() {
+            if dto.id.starts_with("el2-") {
+                continue;
+            }
             let report = hash.file(index, &dto.file_name, dto.size);
             hash_selection(dto, file, report).await?;
         }
@@ -278,7 +286,12 @@ pub(crate) async fn send_cancellable(
         let mut report=progress.file(index,&dto.file_name,dto.size);
         Some(async move {
             let mut file=file;
-            let bits=crate::resume::parse(token,dto.size)?;
+            let streamed=dto.id.starts_with("el2-");
+            let bits=if streamed {
+              let rest=token.strip_prefix("el1.s").context("对方不支持流式校验")?;
+              if let Some(nonce)=rest.strip_prefix('.') {Uuid::parse_str(nonce)?;vec![]}
+              else {crate::resume::parse(&format!("el1.{rest}"),dto.size)?}
+            } else {crate::resume::parse(token,dto.size)?};
  let reused=crate::resume::reused(&bits,dto.size);
  if !bits.is_empty(){let _=events.send(json!({"type":"resumable","bytes":reused,"index":index}));}
  if reused>0{report(reused as usize);}
@@ -294,8 +307,9 @@ pub(crate) async fn send_cancellable(
                 let counter=std::sync::Arc::new(std::sync::atomic::AtomicU64::new(high));
                 let latest=counter.clone();
                 let mut pos=reused;
-                let body=Body::wrap_stream(crate::resume::body(input,dto.size,bits.clone()).inspect_ok(move |data|{
-                    pos+=data.len() as u64;
+                let stream=if streamed {crate::resume::stream_body(input,dto.size,bits.clone()).boxed()} else {crate::resume::body(input,dto.size,bits.clone()).boxed()};
+                let body=Body::wrap_stream(stream.inspect_ok(move |data|{
+                    pos=(pos+data.len() as u64).min(dto.size);
                     latest.fetch_max(pos,std::sync::atomic::Ordering::Relaxed);
                     heartbeat.send_replace(Instant::now());
                 }));

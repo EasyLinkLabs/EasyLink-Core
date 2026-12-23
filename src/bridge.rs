@@ -40,6 +40,8 @@ enum Request {
         endpoint: SocketAddr,
         fingerprint: String,
         files: Vec<PathBuf>,
+        #[serde(default)]
+        streaming: bool,
         #[serde(flatten)]
         device: DeviceOptions,
     },
@@ -102,6 +104,7 @@ async fn run(
             endpoint,
             fingerprint,
             files,
+            streaming,
             device,
         } => {
             anyhow::ensure!(
@@ -122,6 +125,7 @@ async fn run(
                 files,
                 events.clone(),
                 cancel.clone(),
+                streaming,
             );
             tokio::pin!(operation);
             tokio::select! {

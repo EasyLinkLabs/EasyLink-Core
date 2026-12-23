@@ -53,6 +53,15 @@ impl Inbox {
         events: mpsc::UnboundedSender<Value>,
         cancel: CancellationToken,
     ) -> JoinHandle<Result<()>> {
+        self.send_mode(files, events, cancel, false)
+    }
+    fn send_mode(
+        &self,
+        files: Vec<PathBuf>,
+        events: mpsc::UnboundedSender<Value>,
+        cancel: CancellationToken,
+        streaming: bool,
+    ) -> JoinHandle<Result<()>> {
         let peer = Peer {
             alias: "电脑".into(),
             endpoint: ([127, 0, 0, 1], self.port).into(),
@@ -66,6 +75,7 @@ impl Inbox {
             files,
             events,
             cancel,
+            streaming,
         ))
     }
 
@@ -277,6 +287,10 @@ async fn oversized_offer_declined_before_any_bytes_are_uploaded() -> Result<()> 
 
 #[tokio::test]
 async fn recover_interrupted_and_corrupt_blocks_over_https() -> Result<()> {
+    recover(false).await?;
+    recover(true).await
+}
+async fn recover(streaming: bool) -> Result<()> {
     use crate::resume::{Plan, BLOCK};
     use sha2::{Digest, Sha256};
     use std::io::{Seek, Write};
@@ -290,7 +304,7 @@ async fn recover_interrupted_and_corrupt_blocks_over_https() -> Result<()> {
     std::fs::write(&path, &payload)?;
     let mut inbox = Inbox::start().await?;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let send = inbox.send_files(vec![path], tx, CancellationToken::new());
+    let send = inbox.send_mode(vec![path], tx, CancellationToken::new(), streaming);
     let offer = inbox.next().await?;
     let sender = offer["fingerprint"].as_str().unwrap();
     let mut file = FileDto {
@@ -307,6 +321,10 @@ async fn recover_interrupted_and_corrupt_blocks_over_https() -> Result<()> {
         metadata: None,
         preview: None,
     };
+    if streaming {
+        file.id = "el2-previous".into();
+        file.sha256 = None;
+    }
     let load = |sender: &str, pin: &str, f: &FileDto| Plan::load(root.path(), sender, pin, f);
     let p = load(sender, &inbox.pin, &file)?;
     let (chunks, body) = mpsc::channel(1);
@@ -322,9 +340,11 @@ async fn recover_interrupted_and_corrupt_blocks_over_https() -> Result<()> {
     assert_eq!(load(sender, &inbox.pin, &file)?.bits, "110");
     assert_eq!(load("other", &inbox.pin, &file)?.bits, "000");
     assert_eq!(load(sender, "other", &file)?.bits, "000");
+    let old_id = std::mem::replace(&mut file.id, "el1-test".into());
     let original = file.sha256.replace("0".repeat(64));
     assert_eq!(load(sender, &inbox.pin, &file)?.bits, "000");
     file.sha256 = original;
+    file.id = old_id;
     let mut handle = std::fs::OpenOptions::new().write(true).open(&p.data)?;
     handle.seek(std::io::SeekFrom::Start(BLOCK + 6))?;
     handle.write_all(&[7])?;
@@ -344,5 +364,27 @@ async fn recover_interrupted_and_corrupt_blocks_over_https() -> Result<()> {
         payload
     );
     assert_eq!(root.path().read_dir()?.count(), 0);
+    inbox.stop().await
+}
+
+#[tokio::test]
+async fn streamed_without_checkpoints_skips_prehash() -> Result<()> {
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    let file = src.path().join("large.bin");
+    let body = vec![19; crate::resume::BLOCK as usize + 5];
+    std::fs::write(&file, &body)?;
+    let mut inbox = Inbox::start().await?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let send = inbox.send_mode(vec![file], tx, CancellationToken::new(), true);
+    let offer = inbox.next().await?;
+    while let Ok(e) = rx.try_recv() {
+        assert_ne!(e["phase"], "hash");
+    }
+    inbox
+        .commands
+        .send(json!({"action":"accept","id":offer["id"],"directory":dst.path()}))?;
+    timeout(WAIT, send).await???;
+    assert_eq!(std::fs::read(dst.path().join("large.bin"))?, body);
     inbox.stop().await
 }

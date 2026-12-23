@@ -89,6 +89,10 @@ fn peer_event(event: MulticastEvent, seen: &mut HashSet<String>) -> Option<Value
         message.device_type.as_ref(),
         message.device_model.as_deref(),
     );
+    let streaming = message
+        .device_model
+        .as_deref()
+        .is_some_and(|m| m.ends_with(" EL2"));
     let peer = peer_from_message(message, source).ok()?;
     let fingerprint = peer.fingerprint.to_ascii_uppercase();
     if peer.alias.len() > 256
@@ -101,7 +105,7 @@ fn peer_event(event: MulticastEvent, seen: &mut HashSet<String>) -> Option<Value
     }
     Some(
         json!({"type":"peer","alias":peer.alias,"endpoint":peer.endpoint,
-        "fingerprint":fingerprint,"mobile":peer.mobile,"icon":icon}),
+        "fingerprint":fingerprint,"mobile":peer.mobile,"icon":icon,"streaming":streaming}),
     )
 }
 
