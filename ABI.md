@@ -46,6 +46,7 @@
 | --- | --- |
 | `listening` | `port`、`icon`、`mobile` 和当前接收实例的 `fingerprint`。 |
 | `offer` | `id`、`alias`、`icon`、`mobile`、`fingerprint`、`files`。每个文件包含 `name` 和 `size`。客户端逐个会话询问用户。 |
+| `prepare` | 接受时设置 `onDemand: true` 后，按 id 和 index 请求目标，最多同时处理四个。回复 `{"action":"prepared","id":"…","index":0,"handle":{"fd":9,"dev":1,"ino":2}}`，无法直写时 handle 为 null。 |
 | `publish` | `id` 和 `index`。安卓直写的单个文件已校验、同步，等待本机发布。 |
 | `received` | `id`、`index` 和 `direct`。普通接收返回最终 `path`，同名自动加序号。直写时 `direct: true`、`path: null`，客户端按索引使用本机存储句柄。 |
 | `done` | 收到会话 `id` 下的所有文件。 |

@@ -306,6 +306,9 @@ impl Pending {
         Some(Active {
             prefix,
             downloads,
+            slots: (command["onDemand"] == true)
+                .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4))),
+            preparing: HashMap::new(),
             publishing: HashMap::new(),
             id: self.id,
             directory,
@@ -319,6 +322,8 @@ impl Pending {
 struct Active {
     prefix: String,
     downloads: HashMap<usize, std::fs::File>,
+    slots: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    preparing: HashMap<usize, oneshot::Sender<Option<std::fs::File>>>,
     publishing: HashMap<usize, oneshot::Sender<bool>>,
     id: String,
     directory: PathBuf,
@@ -333,6 +338,19 @@ struct Active {
 fn pending_download(item: &Value) -> Option<std::fs::File> {
     use std::os::unix::fs::MetadataExt;
     let fd = item["fd"].as_u64()?;
+    // SAF grants access through the descriptor, not necessarily its backing path.
+    #[cfg(target_os = "android")]
+    let file = {
+        use std::os::fd::FromRawFd;
+        let raw = i32::try_from(fd).ok()?;
+        // SAF owns the original. F_DUPFD_CLOEXEC returns a new owned fd or -1.
+        let duplicate = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) };
+        if duplicate < 0 {
+            return None;
+        }
+        unsafe { std::fs::File::from_raw_fd(duplicate) }
+    };
+    #[cfg(not(target_os = "android"))]
     let file = std::fs::OpenOptions::new()
         .write(true)
         .open(format!("/proc/self/fd/{fd}"))
@@ -381,6 +399,16 @@ async fn serve(
                             server.cancel_v2_session(&a.id).await;
                         }
                         error(&events,&a.id,"已取消接收");
+                    }
+                    continue;
+                }
+                if command["action"]=="prepared" {
+                    if let Some(a)=active.as_mut().filter(|a| command["id"]==a.id) {
+                        if let Some(index)=command["index"].as_u64() {
+                            if let Some(reply)=a.preparing.remove(&(index as usize)) {
+                                let _=reply.send(pending_download(&command["handle"]));
+                            }
+                        }
                     }
                     continue;
                 }
@@ -451,17 +479,27 @@ async fn serve(
                         let directory = a.directory.clone();
                         let prefix=a.prefix.clone();
                         let report = a.progress.file(index,&file.file_name,file.size);
-                        let direct=a.downloads.remove(&index).map(|handle|{
+                        let mut handle=a.downloads.remove(&index);
+                        let prepare=a.slots.clone().map(|slots|{
                             let (tx,rx)=oneshot::channel();
-                            a.publishing.insert(index,tx);
-                            (handle,rx,events.clone())
+                            a.preparing.insert(index,tx);
+                            (slots,rx)
                         });
+                        let (tx,published)=oneshot::channel();
+                        if prepare.is_some() || handle.is_some() { a.publishing.insert(index,tx); }
+                        let events=events.clone();
                         writes.spawn(async move {
                             let stage = tokio::select! {
                                 biased;
                                 _ = reply.closed() => Err(anyhow!("发送方已断开连接")),
                                 result = async {
-                                    if let Some((handle,published,events))=direct{
+                                    let _permit;
+                                    if let Some((slots,prepared))=prepare {
+                                        _permit=slots.acquire_owned().await?;
+                                        let _=events.send(json!({"type":"prepare","id":session_id,"index":index}));
+                                        handle=time::timeout(IDLE,prepared).await??;
+                                    }
+                                    if let Some(handle)=handle{
                                         write_verified(handle,&file,binary_rx,report).await?;
                                         let _=events.send(json!({"type":"publish","id":session_id,"index":index}));
                                         ensure!(time::timeout(IDLE,published).await??,"无法保存文件");
@@ -501,6 +539,7 @@ async fn serve(
                 };
                 match result {
                     Ok((path,index)) => {
+                        a.publishing.remove(&index);
                         a.remaining -= 1;
                         deadline = Instant::now() + IDLE;
                         let _ = events.send(json!({"type":"received","id":a.id,"path":path,"index":index,"direct":path.is_none()}));

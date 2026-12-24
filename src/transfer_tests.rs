@@ -343,3 +343,67 @@ async fn direct_download_requires_publication_before_ack() -> Result<()> {
     assert_eq!(dst.path().read_dir()?.count(), 0);
     inbox.stop().await
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn on_demand_batch_mixes_direct_and_staged_files() -> Result<()> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    let mut files = Vec::new();
+    for i in 0..12 {
+        let path = src.path().join(format!("{i}.bin"));
+        std::fs::write(&path, [i as u8; 1024])?;
+        files.push(path);
+    }
+    let mut inbox = Inbox::start().await?;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let send = inbox.send_files(files, tx, CancellationToken::new());
+    let offer = inbox.next().await?;
+    inbox
+        .commands
+        .send(json!({"action":"accept","id":offer["id"],"directory":dst.path(),"onDemand":true}))?;
+    let mut pending = std::collections::HashMap::new();
+    let mut count = 0;
+    while count < 12 {
+        let e = inbox.next().await?;
+        let i = e["index"].as_u64().unwrap_or_default();
+        match e["type"].as_str() {
+            Some("prepare") => {
+                let handle = if i == 5 {
+                    Value::Null
+                } else {
+                    let f = tempfile::NamedTempFile::new()?;
+                    let m = f.as_file().metadata()?;
+                    let h = json!({"fd":f.as_raw_fd(),"dev":m.dev(),"ino":m.ino()});
+                    pending.insert(i, f);
+                    assert!(pending.len() <= 4);
+                    h
+                };
+                inbox.commands.send(
+                    json!({"action":"prepared","id":offer["id"],"index":i,"handle":handle}),
+                )?;
+            }
+            Some("publish") => {
+                let f = pending.remove(&i).unwrap();
+                let name = offer["files"][i as usize]["name"].as_str().unwrap();
+                assert_eq!(
+                    std::fs::read(f.path())?,
+                    std::fs::read(src.path().join(name))?
+                );
+                inbox
+                    .commands
+                    .send(json!({"action":"published","id":offer["id"],"index":i,"ok":true}))?;
+            }
+            Some("received") => {
+                assert_eq!(e["direct"], i != 5);
+                count += 1;
+            }
+            Some("error") => panic!("{e}"),
+            _ => {}
+        }
+    }
+    timeout(WAIT, send).await???;
+    assert_eq!(dst.path().read_dir()?.count(), 1);
+    inbox.stop().await
+}

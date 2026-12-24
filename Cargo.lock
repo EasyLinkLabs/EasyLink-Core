@@ -341,6 +341,7 @@ dependencies = [
  "bytes",
  "fs4",
  "futures-util",
+ "libc",
  "localsend",
  "rustls",
  "serde",

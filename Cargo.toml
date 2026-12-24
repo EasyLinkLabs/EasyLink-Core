@@ -32,3 +32,6 @@ tokio-stream = "0.1"
 opt-level = 2
 [profile.dev.package.num-bigint-dig]
 opt-level = 2
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
