@@ -63,13 +63,22 @@ fn write_new(directory: &Path, stem: &str, outputs: &[(&str, &[u8])]) -> Result<
         f.as_file().sync_all()?;
         pending.push((ext, f));
     }
-    let base: String = stem.chars().take(56).collect();
+    // Some Android galleries look at the MP suffix before reading XMP.
+    // Keep the suffix even when disambiguating a collision.
+    let motion = matches!(outputs, [("jpg" | "heic" | "avif", _)]);
+    let base = if motion {
+        stem.strip_suffix("_MP").unwrap_or(stem)
+    } else {
+        stem
+    };
+    let base: String = base.chars().take(56).collect();
     for i in 0..1000 {
         let name = if i == 0 {
             base.clone()
         } else {
             format!("{base} ({i})")
         };
+        let name = if motion { format!("{name}_MP") } else { name };
         let paths: Vec<_> = pending
             .iter()
             .map(|(ext, _)| directory.join(format!("{name}.{ext}")))
@@ -187,6 +196,16 @@ mod tests {
         );
         assert_eq!(std::fs::read(&paths[0]).unwrap(), b"one");
         assert_eq!(std::fs::read(&paths[1]).unwrap(), b"two");
+    }
+
+    #[test]
+    fn android_gallery_suffix_survives_name_collision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outputs: &[(&str, &[u8])] = &[("heic", b"payload")];
+        let a = write_new(tmp.path(), "photo", outputs).unwrap();
+        let b = write_new(tmp.path(), "photo_MP", outputs).unwrap();
+        assert_eq!(a[0], tmp.path().join("photo_MP.heic"));
+        assert_eq!(b[0], tmp.path().join("photo (1)_MP.heic"));
     }
 
     #[tokio::test]
