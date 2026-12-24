@@ -28,4 +28,4 @@ rm -rf .transport/src .transport/assets
 cp -R .upstream/packages/core/assets .transport/assets
 cp -R .upstream/packages/core/src .transport/src
 cp .upstream/packages/core/Cargo.toml .transport/Cargo.toml
-git apply --ignore-space-change --directory=.transport resume.patch
+git apply --ignore-space-change --directory=.transport streaming.patch

@@ -92,7 +92,7 @@ fn peer_event(event: MulticastEvent, seen: &mut HashSet<String>) -> Option<Value
     let streaming = message
         .device_model
         .as_deref()
-        .is_some_and(|m| m.ends_with(" EL2"));
+        .is_some_and(|m| m.ends_with(" EL3"));
     let peer = peer_from_message(message, source).ok()?;
     let fingerprint = peer.fingerprint.to_ascii_uppercase();
     if peer.alias.len() > 256

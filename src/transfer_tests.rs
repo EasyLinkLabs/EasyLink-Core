@@ -286,93 +286,11 @@ async fn oversized_offer_declined_before_any_bytes_are_uploaded() -> Result<()> 
 }
 
 #[tokio::test]
-async fn recover_interrupted_and_corrupt_blocks_over_https() -> Result<()> {
-    recover(false).await?;
-    recover(true).await
-}
-async fn recover(streaming: bool) -> Result<()> {
-    use crate::resume::{Plan, BLOCK};
-    use sha2::{Digest, Sha256};
-    use std::io::{Seek, Write};
-    let root = tempfile::tempdir()?;
-    let destination = tempfile::tempdir()?;
-    let src = tempfile::tempdir()?;
-    let path = src.path().join("movie.bin");
-    let block = BLOCK as usize;
-    let mut payload = vec![23u8; 2 * block + 19];
-    payload[block..].fill(19);
-    std::fs::write(&path, &payload)?;
-    let mut inbox = Inbox::start().await?;
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let send = inbox.send_mode(vec![path], tx, CancellationToken::new(), streaming);
-    let offer = inbox.next().await?;
-    let sender = offer["fingerprint"].as_str().unwrap();
-    let mut file = FileDto {
-        id: "el1-previous".into(),
-        file_name: "movie.bin".into(),
-        size: payload.len() as u64,
-        file_type: "application/octet-stream".into(),
-        sha256: Some(
-            Sha256::digest(&payload)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
-        ),
-        metadata: None,
-        preview: None,
-    };
-    if streaming {
-        file.id = "el2-previous".into();
-        file.sha256 = None;
-    }
-    let load = |sender: &str, pin: &str, f: &FileDto| Plan::load(root.path(), sender, pin, f);
-    let p = load(sender, &inbox.pin, &file)?;
-    let (chunks, body) = mpsc::channel(1);
-    chunks
-        .send(bytes::Bytes::copy_from_slice(&payload[..2 * block]))
-        .await?;
-    drop(chunks);
-    assert!(p
-        .receive(destination.path(), &file, body, |_| {})
-        .await
-        .is_err());
-    assert_eq!(destination.path().read_dir()?.count(), 0);
-    assert_eq!(load(sender, &inbox.pin, &file)?.bits, "110");
-    assert_eq!(load("other", &inbox.pin, &file)?.bits, "000");
-    assert_eq!(load(sender, "other", &file)?.bits, "000");
-    let old_id = std::mem::replace(&mut file.id, "el1-test".into());
-    let original = file.sha256.replace("0".repeat(64));
-    assert_eq!(load(sender, &inbox.pin, &file)?.bits, "000");
-    file.sha256 = original;
-    file.id = old_id;
-    let mut handle = std::fs::OpenOptions::new().write(true).open(&p.data)?;
-    handle.seek(std::io::SeekFrom::Start(BLOCK + 6))?;
-    handle.write_all(&[7])?;
-    drop(handle);
-    assert_eq!(load(sender, &inbox.pin, &file)?.bits, "100");
-    inbox.commands.send(json!({"action":"accept","id":offer["id"],"directory":destination.path(),"resumeRoot":root.path(),"receiverPin":inbox.pin}))?;
-    timeout(WAIT, send).await???;
-    let mut reused = None;
-    while let Ok(e) = rx.try_recv() {
-        if e["type"] == "resumable" {
-            reused = e["bytes"].as_u64()
-        }
-    }
-    assert_eq!(reused, Some(BLOCK));
-    assert_eq!(
-        std::fs::read(destination.path().join("movie.bin"))?,
-        payload
-    );
-    assert_eq!(root.path().read_dir()?.count(), 0);
-    inbox.stop().await
-}
-
-#[tokio::test]
 async fn streamed_without_checkpoints_skips_prehash() -> Result<()> {
     let src = tempfile::tempdir()?;
     let dst = tempfile::tempdir()?;
     let file = src.path().join("large.bin");
-    let body = vec![19; crate::resume::BLOCK as usize + 5];
+    let body = vec![19; crate::streaming::MIN_SIZE as usize + 5];
     std::fs::write(&file, &body)?;
     let mut inbox = Inbox::start().await?;
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -383,8 +301,45 @@ async fn streamed_without_checkpoints_skips_prehash() -> Result<()> {
     }
     inbox
         .commands
-        .send(json!({"action":"accept","id":offer["id"],"directory":dst.path()}))?;
+        .send(json!({"action":"accept","id":offer["id"],"directory":dst.path(),"resumeRoot":dst.path().join("legacy"),"receiverPin":"legacy"}))?;
     timeout(WAIT, send).await???;
     assert_eq!(std::fs::read(dst.path().join("large.bin"))?, body);
+    assert!(!dst.path().join("legacy").exists());
+    inbox.stop().await
+}
+
+// Simulate Android's pending MediaStore descriptor with a second, empty
+// local file. No successful upload acknowledgement before publication.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn direct_download_requires_publication_before_ack() -> Result<()> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    let path = src.path().join("movie.mp4");
+    let body = vec![27; crate::streaming::MIN_SIZE as usize + 12];
+    std::fs::write(&path, &body)?;
+    let pending = tempfile::NamedTempFile::new()?;
+    let meta = pending.as_file().metadata()?;
+    let mut inbox = Inbox::start().await?;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let send = inbox.send_mode(vec![path], tx, CancellationToken::new(), true);
+    let offer = inbox.next().await?;
+    inbox.commands.send(json!({"action":"accept","id":offer["id"],"directory":dst.path(),"downloads":[{"fd":pending.as_raw_fd(),"dev":meta.dev(),"ino":meta.ino()}]}))?;
+    loop {
+        let event = inbox.next().await?;
+        if event["type"] == "publish" {
+            break;
+        }
+        assert_ne!(event["type"], "received");
+        assert_ne!(event["type"], "error");
+    }
+    assert_eq!(std::fs::read(pending.path())?, body);
+    assert!(!send.is_finished());
+    inbox
+        .commands
+        .send(json!({"action":"published","id":offer["id"],"index":0,"ok":true}))?;
+    timeout(WAIT, send).await???;
+    assert_eq!(dst.path().read_dir()?.count(), 0);
     inbox.stop().await
 }

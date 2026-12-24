@@ -130,15 +130,14 @@ async fn run(
             tokio::pin!(operation);
             tokio::select! {
                 result = &mut operation => result?,
-                paused = async {
+                _ = async {
                     while let Some(command) = commands.recv().await {
-                        if command["action"] == "pause" { return true; }
                         if command["action"] == "cancel" { break; }
-                    } false
+                    }
                 } => {
                     cancel.cancel();
                     // Let the HTTP client release a session it has already opened.
-                    let result=operation.await;if paused && result.is_err(){anyhow::bail!("传输已暂停")} result?;
+                    operation.await?;
                 },
             }
         }

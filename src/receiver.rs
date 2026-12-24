@@ -71,7 +71,7 @@ pub(crate) async fn listen_with_options(
     let info = ClientInfo {
         alias: alias.clone(),
         device_type: Some(icon.kind()),
-        device_model: Some(format!("{} EL2", icon.model())),
+        device_model: Some(format!("{} EL3", icon.model())),
         version: PROTOCOL_VERSION_V2.into(),
         token: identity.fingerprint.clone(),
     };
@@ -99,7 +99,7 @@ pub(crate) async fn listen_with_options(
     }));
     let device = MulticastDevice {
         alias,
-        device_model: Some(format!("{} EL2", icon.model())),
+        device_model: Some(format!("{} EL3", icon.model())),
         device_type: Some(icon.kind()),
         port: server.port(),
         version: PROTOCOL_VERSION_V2.into(),
@@ -185,8 +185,7 @@ async fn advertise_until_failure(
 }
 
 struct Pending {
-    candidates: Vec<FileDto>,
-    sender: String,
+    streaming: std::collections::HashSet<String>,
     id: String,
     indices: HashMap<String, usize>,
     total: u64,
@@ -212,13 +211,10 @@ impl Pending {
             .map(|f| json!({"name":f.file_name, "size":f.size}))
             .collect();
         let total = sorted.iter().map(|f| f.size).sum(); // checked by valid_offer
-        let candidates = sorted
+        let streaming = sorted
             .iter()
-            .filter(|f| {
-                crate::resume::eligible(f.size)
-                    && (f.id.starts_with("el1-") || crate::resume::streamed(f))
-            })
-            .cloned()
+            .filter(|f| crate::streaming::streamed(f))
+            .map(|f| f.id.clone())
             .collect();
         let indices = sorted
             .into_iter()
@@ -231,8 +227,7 @@ impl Pending {
         }));
         Self {
             id,
-            candidates,
-            sender: fingerprint,
+            streaming,
             indices,
             total,
             decision,
@@ -283,70 +278,35 @@ impl Pending {
         }
         let remaining = self.indices.len();
         let accepted = self.indices.keys().cloned().collect();
-        let root = command["resumeRoot"].as_str().map(PathBuf::from);
-        let pin = command["receiverPin"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let hours = command["retentionHours"]
-            .as_u64()
-            .filter(|h| matches!(h, 1 | 6 | 24 | 72 | 168))
-            .unwrap_or(24);
-        let streaming: Vec<_> = self
-            .candidates
-            .iter()
-            .filter(|f| crate::resume::streamed(f))
-            .map(|f| f.id.clone())
-            .collect();
-        let destination = directory.clone();
-        let plans = tokio::task::spawn_blocking(move || {
-            let mut plans = HashMap::new();
-            if let Some(root) =
-                root.filter(|p| p.is_absolute() && !pin.is_empty() && !self.candidates.is_empty())
-            {
-                if crate::resume::expire(&root, hours).is_ok()
-                    && fs4::available_space(&root).unwrap_or(0)
-                        >= if crate::resume::same_volume(&root, &destination) {
-                            self.total
-                        } else {
-                            self.total.saturating_mul(2)
-                        }
-                {
-                    let mut seen = std::collections::HashSet::new();
-                    for file in self.candidates {
-                        if let Ok(plan) =
-                            crate::resume::Plan::load(&root, &self.sender, &pin, &file)
-                        {
-                            if seen.insert(plan.data.clone()) {
-                                plans.insert(file.id, plan);
-                            }
-                        }
-                    }
+        // Only the local accept command can supply app-owned pending downloads.
+        let mut downloads = HashMap::new();
+        if let Some(list) = command["downloads"].as_array() {
+            for (index, item) in list.iter().enumerate().take(remaining) {
+                if let Some(file) = pending_download(item) {
+                    downloads.insert(index, file);
                 }
             }
-            plans
-        })
-        .await
-        .unwrap_or_default();
-        let mut hints: HashMap<_, _> = plans
-            .iter()
-            .map(|(id, p)| (id.clone(), p.bits.clone()))
-            .collect();
-        for id in streaming {
-            hints.entry(id).or_default().insert(0, 's');
         }
+        let hints = self.streaming;
         let decision = if hints.is_empty() {
             Decision::Accept(accepted)
         } else {
-            Decision::AcceptBlocks(accepted, hints)
+            Decision::AcceptStreams(accepted, hints)
         };
         if self.decision.send(decision).is_err() {
             error(events, &self.id, "发送方已断开连接");
             return None;
         }
         let progress = Progress::new(events, "receive", Some(&self.id), remaining, self.total);
+        let prefix = command["stagingKey"]
+            .as_str()
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|key| format!(".easylink-part-{key}-"))
+            .unwrap_or_else(|| ".easylink-part-".into());
         Some(Active {
-            plans,
+            prefix,
+            downloads,
+            publishing: HashMap::new(),
             id: self.id,
             directory,
             remaining,
@@ -357,12 +317,36 @@ impl Pending {
 }
 
 struct Active {
-    plans: HashMap<String, crate::resume::Plan>,
+    prefix: String,
+    downloads: HashMap<usize, std::fs::File>,
+    publishing: HashMap<usize, oneshot::Sender<bool>>,
     id: String,
     directory: PathBuf,
     remaining: usize,
     indices: HashMap<String, usize>,
     progress: Progress,
+}
+
+// Reopen while Kotlin owns the descriptor. Never assume ownership of
+// a foreign raw fd. Check its identity before writing, without truncation.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn pending_download(item: &Value) -> Option<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let fd = item["fd"].as_u64()?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/self/fd/{fd}"))
+        .ok()?;
+    let stat = file.metadata().ok()?;
+    (stat.is_file()
+        && stat.len() == 0
+        && stat.dev() == item["dev"].as_u64()?
+        && stat.ino() == item["ino"].as_u64()?)
+    .then_some(file)
+}
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+fn pending_download(_: &Value) -> Option<std::fs::File> {
+    None
 }
 
 fn error(events: &Events, id: &str, message: &str) {
@@ -389,7 +373,7 @@ async fn serve(
                 let Some(command) = command else {break Ok(())};
                 if command["action"] == "cancel" && active.as_ref().is_some_and(|a| command["id"] == a.id) {
                     if let Some(a) = active.take() {
-                        writes.shutdown().await;for p in a.plans.values(){p.remove();}
+                        writes.shutdown().await;
                         if !server.cancel_v2_session(&a.id).await {
                             // accept and cancel may arrive in one poll. Give the
                             // upstream prepare handler a turn to activate its slot.
@@ -397,6 +381,16 @@ async fn serve(
                             server.cancel_v2_session(&a.id).await;
                         }
                         error(&events,&a.id,"已取消接收");
+                    }
+                    continue;
+                }
+                if command["action"]=="published" {
+                    if let Some(a)=active.as_mut().filter(|a|command["id"]==a.id){
+                        if let Some(index)=command["index"].as_u64(){
+                            if let Some(reply)=a.publishing.remove(&(index as usize)){
+                                let _=reply.send(command["ok"]==true);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -449,18 +443,33 @@ async fn serve(
                     }
                 }
                 Some(Event::FileUpload {session_id, file, target_tx, ..}) => {
-                    let Some(a) = active.as_ref().filter(|a| a.id == session_id) else {continue};
+                    let Some(a) = active.as_mut().filter(|a| a.id == session_id) else {continue};
                     let Some(&index) = a.indices.get(&file.id) else {continue};
                     let (binary_tx, binary_rx) = mpsc::channel(16);
                     let (mut reply, result_rx) = oneshot::channel();
                     if target_tx.send(FileUploadTarget::Stream { binary_tx, result_rx }).is_ok() {
-                        let plan=a.plans.get(&file.id).cloned();let directory = a.directory.clone();
+                        let directory = a.directory.clone();
+                        let prefix=a.prefix.clone();
                         let report = a.progress.file(index,&file.file_name,file.size);
+                        let direct=a.downloads.remove(&index).map(|handle|{
+                            let (tx,rx)=oneshot::channel();
+                            a.publishing.insert(index,tx);
+                            (handle,rx,events.clone())
+                        });
                         writes.spawn(async move {
                             let stage = tokio::select! {
                                 biased;
                                 _ = reply.closed() => Err(anyhow!("发送方已断开连接")),
-                                result = async {match plan{Some(p)=>p.receive(&directory,&file,binary_rx,report).await,None=>stage_file(&directory,&file,binary_rx,report).await}} => result,
+                                result = async {
+                                    if let Some((handle,published,events))=direct{
+                                        write_verified(handle,&file,binary_rx,report).await?;
+                                        let _=events.send(json!({"type":"publish","id":session_id,"index":index}));
+                                        ensure!(time::timeout(IDLE,published).await??,"无法保存文件");
+                                        Ok(None)
+                                    }else{
+                                        stage_file(&directory,&prefix,&file,binary_rx,report).await.map(Some)
+                                    }
+                                } => result,
                             };
                             Completion {stage, name:file.file_name, index, reply}
                         });
@@ -494,7 +503,7 @@ async fn serve(
                     Ok((path,index)) => {
                         a.remaining -= 1;
                         deadline = Instant::now() + IDLE;
-                        let _ = events.send(json!({"type":"received","id":a.id,"path":path,"index":index}));
+                        let _ = events.send(json!({"type":"received","id":a.id,"path":path,"index":index,"direct":path.is_none()}));
                     }
                     Err(e) => {
                         server.cancel_v2_session(&a.id).await;
@@ -543,19 +552,30 @@ fn valid_offer(files: &HashMap<String, FileDto>) -> bool {
 // Compute the optional checksum here before publication and HTTP acknowledgement.
 async fn stage_file(
     dir: &Path,
+    prefix: &str,
     file: &FileDto,
-    mut chunks: mpsc::Receiver<Bytes>,
-    mut report: impl FnMut(usize),
+    chunks: mpsc::Receiver<Bytes>,
+    report: impl FnMut(usize),
 ) -> Result<TempPath> {
     let (handle, temp) = tempfile::Builder::new()
-        .prefix(".easylink-part-")
+        .prefix(prefix)
         .tempfile_in(dir)
         .context("无法在接收文件夹中创建临时文件")?
         .into_parts();
+    write_verified(handle, file, chunks, report).await?;
+    Ok(temp)
+}
+
+async fn write_verified(
+    handle: std::fs::File,
+    file: &FileDto,
+    mut chunks: mpsc::Receiver<Bytes>,
+    mut report: impl FnMut(usize),
+) -> Result<()> {
     let mut writer = BufWriter::with_capacity(512 * 1024, tokio::fs::File::from_std(handle));
     let mut remaining = file.size;
     let mut digest = Sha256::new();
-    let streamed = crate::resume::streamed(file);
+    let streamed = crate::streaming::streamed(file);
     let mut tail = Bytes::new();
     while let Some(mut chunk) = time::timeout(IDLE, chunks.recv())
         .await
@@ -581,7 +601,7 @@ async fn stage_file(
     }
     ensure!(remaining == 0, "文件接收不完整");
     let expected = if streamed {
-        Some(crate::resume::trailer(tail, &mut chunks).await?)
+        Some(crate::streaming::trailer(tail, &mut chunks).await?)
     } else {
         file.sha256.clone()
     };
@@ -605,20 +625,22 @@ async fn stage_file(
         .sync_all()
         .await
         .context("无法保存文件")?;
-    Ok(temp)
+    Ok(())
 }
 
 struct Completion {
-    stage: Result<TempPath>,
+    stage: Result<Option<TempPath>>,
     name: String,
     index: usize,
     reply: Reply,
 }
 
 impl Completion {
-    fn commit(self, dir: &Path) -> Result<PathBuf> {
+    fn commit(self, dir: &Path) -> Result<Option<PathBuf>> {
         ensure!(!self.reply.is_closed(), "发送方已断开连接");
-        let result = self.stage.and_then(|temp| publish(temp, dir, &self.name));
+        let result = self
+            .stage
+            .and_then(|temp| temp.map(|t| publish(t, dir, &self.name)).transpose());
         let _ = self
             .reply
             .send(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
@@ -683,7 +705,8 @@ mod tests {
     async fn same_name_does_not_overwrite() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = offer("测试.txt", b"new");
-        let staged = stage_file(dir.path(), &file, chunks(b"new"), |_| {}).await?;
+        let staged =
+            stage_file(dir.path(), ".easylink-part-", &file, chunks(b"new"), |_| {}).await?;
         // A competing writer created the name *after* staging began.
         fs::write(dir.path().join("测试.txt"), b"old")?;
         let destination = publish(staged, dir.path(), &file.file_name)?;
@@ -698,9 +721,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let file = offer("a.txt", b"abc");
         for bad in [b"ab".as_slice(), b"abcx", b"def"] {
-            assert!(stage_file(dir.path(), &file, chunks(bad), |_| {})
-                .await
-                .is_err());
+            assert!(
+                stage_file(dir.path(), ".easylink-part-", &file, chunks(bad), |_| {})
+                    .await
+                    .is_err()
+            );
             assert_eq!(fs::read_dir(dir.path())?.count(), 0);
         }
         Ok(())
@@ -710,11 +735,11 @@ mod tests {
     async fn dropped_request_does_not_publish_even_after_full_write() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = offer("a.txt", b"abc");
-        let stage = stage_file(dir.path(), &file, chunks(b"abc"), |_| {}).await;
+        let stage = stage_file(dir.path(), ".easylink-part-", &file, chunks(b"abc"), |_| {}).await;
         let (reply, answer) = oneshot::channel();
         drop(answer);
         let completed = Completion {
-            stage,
+            stage: stage.map(Some),
             name: file.file_name,
             index: 0,
             reply,
