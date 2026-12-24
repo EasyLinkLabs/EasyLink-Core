@@ -1,6 +1,7 @@
 //! EasyLink 局域网发现与 LocalSend v2 HTTPS 文件收发。接收须逐次确认。
 mod bridge;
 mod device;
+mod motion;
 mod progress;
 pub mod receiver;
 mod scan;

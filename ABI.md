@@ -77,3 +77,15 @@
 ## 仅本机媒体服务使用的临时身份
 
 `{"action":"identity"}` 每次新建独立的临时 TLS 身份，通过当前句柄返回一条 `identity` 事件和 `finished`。`certificate` 和 `key` 分别为 PEM 证书和私钥，`fingerprint` 为证书 SHA-256 的十六进制表示。调用方不得保存、转发、打印或记录私钥及整条事件。此操作不启动网络服务，不复用文件传输身份。
+
+## 实况照片
+
+`action: "motion"` 只在本机发起。文件传输协议和原件内容保持不变。输入为本地绝对路径 `path`，Android 也可使用带设备号、inode 和大小的已验证只读文件描述符引用。相册、系统文件提供方的授权与资源回收由客户端管理。单次分析或转换的总输入上限为移动端 64 MiB、桌面 192 MiB，超过上限仍可原样传输。
+
+| operation | 输入 | motion 事件 |
+| --- | --- | --- |
+| inspect | path | embedded、identifier、format、timestampUs、hdr |
+| preview | path、可选的配对视频 video、临时目录 directory | paths 包含一段未转码的视频 |
+| export | path、可选的配对视频 video、directory、target | paths 包含新的单文件或照片与 MOV |
+
+target 支持 google、xiaomi、samsung、vivo、oppo、oneplus、huawei、honor、apple。配对标识互相冲突时拒绝转换。目录必须已存在。发生重名时，配对文件统一使用新后缀，已有文件不会被覆盖。客户端不会把本地路径、配对标识或预览文件附加到网络协议中。

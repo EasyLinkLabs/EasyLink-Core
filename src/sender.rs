@@ -40,7 +40,7 @@ fn chunks<R: AsyncRead + Unpin>(reader: R, size: u64) -> impl Stream<Item = io::
 
 // Retain the open handle across the receiver's decision rather than reopening
 // a potentially replaced file by path. Only the basename enters the DTO.
-async fn open_selection(path: PathBuf) -> Result<(FileDto, File)> {
+pub(crate) async fn open_selection(path: PathBuf) -> Result<(FileDto, File)> {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())

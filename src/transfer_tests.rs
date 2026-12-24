@@ -407,3 +407,49 @@ async fn on_demand_batch_mixes_direct_and_staged_files() -> Result<()> {
     assert_eq!(dst.path().read_dir()?.count(), 1);
     inbox.stop().await
 }
+
+/// Pass a local directory of camera samples, never checked into this repository.
+/// Test both the checked and streaming sender paths over a real HTTPS socket.
+#[tokio::test]
+#[ignore = "set EASYLINK_MOTION_FIXTURES to an external sample directory"]
+async fn original_motion_batch() -> Result<()> {
+    let source = PathBuf::from(std::env::var_os("EASYLINK_MOTION_FIXTURES").context("fixtures")?);
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&source)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            files.push(entry.path());
+        }
+    }
+    anyhow::ensure!(!files.is_empty(), "No samples selected");
+    for streaming in [true, false] {
+        let destination = tempfile::tempdir()?;
+        let mut receiver = Inbox::start().await?;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let send = receiver.send_mode(files.clone(), tx, CancellationToken::new(), streaming);
+        let offer = receiver.next().await?;
+        assert_eq!(offer["type"], "offer");
+        receiver
+            .commands
+            .send(json!({"action":"accept","id":offer["id"],"directory":destination.path()}))?;
+        let mut saved = std::collections::HashSet::new();
+        loop {
+            let event = receiver.next().await?;
+            match event["type"].as_str() {
+                Some("done") => break,
+                Some("progress") => continue,
+                Some("received") => {
+                    let path = PathBuf::from(event["path"].as_str().context("path")?);
+                    let name = path.file_name().context("name")?;
+                    assert!(saved.insert(name.to_owned()));
+                    assert!(std::fs::read(source.join(name))? == std::fs::read(path)?);
+                }
+                _ => anyhow::bail!("unexpected transfer event"),
+            }
+        }
+        assert_eq!(saved.len(), files.len());
+        timeout(WAIT, send).await???;
+        receiver.stop().await?;
+    }
+    Ok(())
+}

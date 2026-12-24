@@ -18,6 +18,7 @@ use zeroize::Zeroize;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 enum Request {
+    Motion(crate::motion::Request),
     Listen {
         alias: String,
         #[serde(flatten)]
@@ -64,6 +65,9 @@ async fn run(
     mut commands: UnboundedReceiver<Value>,
 ) -> anyhow::Result<()> {
     match request {
+        Request::Motion(operation) => {
+            let _ = events.send(operation.run().await?);
+        }
         Request::Verify {
             endpoint,
             fingerprint,
