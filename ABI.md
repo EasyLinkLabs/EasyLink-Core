@@ -46,13 +46,21 @@
 | --- | --- |
 | `listening` | `port`、`icon`、`mobile` 和当前接收实例的 `fingerprint`。 |
 | `offer` | `id`、`alias`、`icon`、`mobile`、`fingerprint`、`files`。每个文件包含 `name` 和 `size`。客户端逐个会话询问用户。 |
-| `received` | `id`、`index` 和最终实际保存的 `path`。同名冲突自动加序号。 |
+| `publish` | `id` 和 `index`。安卓直写的单个文件已校验、同步，等待本机发布。 |
+| `received` | `id`、`index` 和 `direct`。普通接收返回最终 `path`，同名自动加序号。直写时 `direct: true`、`path: null`，客户端按索引使用本机存储句柄。 |
 | `done` | 收到会话 `id` 下的所有文件。 |
 | `error` | `id` 和 `message`。预检空间不足另含 `code="insufficient_space"`、`required` 和 `available`（字节）。 |
 
 `offer.fingerprint` 取自发送方在双向 TLS 握手中实际出示的证书。未出示证书或声明与证书不符时不会产生 `offer`。这证明了证书持有关系，仍需用户确认首次配对和每次收件。普通 `scan` 返回的 `peer` 不能作为已认证设备，稳定身份也不授予音视频权限。
 
 接收任务通过 `{"action":"accept","id":"…","directory":"/existing/directory"}` 选择已有文件夹，通过 `{"action":"reject","id":"…"}` 拒绝。取消接收使用 `{"action":"cancel","id":"…"}`，取消发送使用 `{"action":"cancel"}`。发送端取消后以 `failed` 结束，接收端当前会话用 `error` 报告中断。已保存的完整文件会保留，尚未发布的临时文件会清理。网络中断时，对端可能需要等到超时后才能释放会话。
+
+### 存储与校验
+
+- 对端通告 EL3 时可在发送命令中设置 `streaming: true`。达到 8 MiB 的文件随数据流附加 SHA-256，其余走标准预校验路径。每次都从头传输，不再保存或协商断点。
+- Windows 可在 `accept` 中提供随机的 32 位十六进制 `stagingKey`，仅用于标识本次写入的临时文件。
+- Android 可在 `accept` 中提供与文件顺序一致的 `downloads` 数组。每项为本机新建的待发布文件的 `{fd,dev,ino}` 或 `null`。这些字段不得从远端取得。客户端保持原描述符打开，核心独立打开并检查文件身份和空文件状态。无法使用时走普通接收路径，客户端应丢弃未使用的待发布文件。
+- 收到 `publish` 后，客户端发布该项并回复 `{"action":"published","id":"…","index":0,"ok":true}`，发布失败传 `false`。只有成功后核心才确认上传。会话中断时客户端需关闭剩余描述符并清除未发布项。
 
 ### 进度与重试
 
