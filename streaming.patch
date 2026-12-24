@@ -1,9 +1,9 @@
 --- a/src/http/server/v2.rs
 +++ b/src/http/server/v2.rs
-@@ -151,6 +151,10 @@
-     /// An empty set responds with 204 (no file transfer needed).
+@@ -152,5 +152,9 @@
      Accept(HashSet<String>),
-
+-
++
 +    /// EasyLink: opt in for application-verified SHA-256 trailers.
 +    /// Keep an unpredictable single-use token for each file.
 +    AcceptStreams(HashSet<String>, HashSet<String>),
@@ -14,7 +14,8 @@
 @@ -335,7 +339,12 @@
          }
      };
-
+-
++
 +    let mut streams = HashSet::new();
      let accepted_ids = match decision {
 +        PrepareUploadDecisionV2::AcceptStreams(ids, hints) => {
