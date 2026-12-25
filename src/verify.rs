@@ -102,7 +102,9 @@ fn checked_peer(endpoint: SocketAddr, fingerprint: &str, info: InfoResponseDtoV2
     );
     let icon =
         crate::device::Icon::from_peer(info.device_type.as_ref(), info.device_model.as_deref());
+    let target = crate::device::motion_target(info.device_model.as_deref());
     Ok(json!({"type":"peer","alias":info.alias,"endpoint":endpoint,
+        "motionTarget":target,
         "fingerprint":fingerprint.to_ascii_uppercase(),"mobile":icon.mobile(),"icon":icon,"streaming":info.device_model.as_deref().is_some_and(|m|m.ends_with(" EL3"))}))
 }
 
@@ -178,6 +180,7 @@ mod tests {
         let device = crate::device::DeviceOptions {
             icon: crate::device::Icon::Laptop,
             identity: None,
+            motion_target: Some("apple".into()),
         };
         let listener = tokio::spawn(crate::receiver::listen_with_options(
             "测试设备".into(),
@@ -195,6 +198,8 @@ mod tests {
         let peer = checked_peer(ip, pin, info)?;
         assert_eq!(peer["alias"], "测试设备");
         assert_eq!(peer["icon"], "laptop");
+        assert_eq!(peer["motionTarget"], "apple");
+        assert_eq!(peer["streaming"], true);
         assert_eq!(peer["mobile"], false);
         assert!(request(ip, &"00".repeat(32), &identity).await.is_err());
         drop(commands);

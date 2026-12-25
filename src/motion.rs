@@ -2,14 +2,15 @@
 //! can trigger a conversion. Only metadata crosses the Flutter ABI.
 use crate::sender;
 use anyhow::{anyhow, ensure, Context, Result};
-use easylink_motionphoto::{self as mp, apple};
+use easylink_motionphoto::stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    io::Write,
+    fs::File,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
-use tokio::io::AsyncReadExt;
+use tempfile::NamedTempFile;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,44 +29,60 @@ pub(crate) struct Request {
     directory: Option<PathBuf>,
 }
 
-// A memory limit on optional analysis, never on the transfer itself. Allow
-// space for both the input and the resulting lossless copies on mobile.
-const MAX_INPUT: u64 = if cfg!(any(target_os = "android", target_os = "ios")) {
-    64 * 1024 * 1024
-} else {
-    192 * 1024 * 1024
-};
-
-async fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    ensure!(path.is_absolute(), "Invalid source");
-    let (_, mut file) = sender::open_selection(path.to_owned()).await?;
-    let size = file.metadata().await?.len();
-    ensure!(size > 0 && size <= limit, "Motion Photo input size limit");
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size as usize)?;
-    bytes.resize(size as usize, 0);
-    file.read_exact(&mut bytes).await?;
-    ensure!(file.metadata().await?.len() == size, "Source changed");
-    Ok(bytes)
+// Take the very same validated descriptor as a normal outgoing transfer.
+// Keep it open through all seeks and reject an input edited during the job.
+struct Input {
+    file: File,
+    len: u64,
+    modified: Option<SystemTime>,
 }
 
-fn write_new(directory: &Path, stem: &str, outputs: &[(&str, &[u8])]) -> Result<Vec<PathBuf>> {
+impl Input {
+    async fn open(path: &Path) -> Result<Self> {
+        ensure!(path.is_absolute(), "Invalid source");
+        let (_, file) = sender::open_selection(path.to_owned()).await?;
+        let meta = file.metadata().await?;
+        Ok(Self {
+            file: file.into_std().await,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    fn unchanged(&self) -> Result<()> {
+        let meta = self.file.metadata()?;
+        ensure!(
+            self.len == meta.len() && self.modified == meta.modified().ok(),
+            "Source changed"
+        );
+        Ok(())
+    }
+}
+
+fn write_new(
+    directory: &Path,
+    stem: &str,
+    extensions: &[&str],
+    produce: impl FnOnce(&mut [NamedTempFile]) -> Result<()>,
+) -> Result<Vec<PathBuf>> {
     ensure!(
         directory.is_absolute() && directory.is_dir(),
         "Invalid destination"
     );
-    // Stage and flush the complete set before publication. If either paired
-    // name is occupied, retry both with the same suffix. Never clobber files.
-    let mut pending = Vec::new();
-    for (ext, data) in outputs {
-        let mut f = tempfile::NamedTempFile::new_in(directory)?;
-        f.write_all(data)?;
+    // Temporary files in the destination filesystem allow streaming and
+    // no-clobber publication without an additional whole-file copy.
+    let mut pending = extensions
+        .iter()
+        .map(|_| NamedTempFile::new_in(directory))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    produce(&mut pending)?;
+    for f in &pending {
+        ensure!(f.as_file().metadata()?.len() != 0, "Missing media");
         f.as_file().sync_all()?;
-        pending.push((ext, f));
     }
     // Some Android galleries look at the MP suffix before reading XMP.
     // Keep the suffix even when disambiguating a collision.
-    let motion = matches!(outputs, [("jpg" | "heic" | "avif", _)]);
+    let motion = matches!(extensions, ["jpg" | "heic" | "avif"]);
     let base = if motion {
         stem.strip_suffix("_MP").unwrap_or(stem)
     } else {
@@ -79,15 +96,15 @@ fn write_new(directory: &Path, stem: &str, outputs: &[(&str, &[u8])]) -> Result<
             format!("{base} ({i})")
         };
         let name = if motion { format!("{name}_MP") } else { name };
-        let paths: Vec<_> = pending
+        let paths: Vec<_> = extensions
             .iter()
-            .map(|(ext, _)| directory.join(format!("{name}.{ext}")))
+            .map(|ext| directory.join(format!("{name}.{ext}")))
             .collect();
         if paths.iter().any(|path| path.symlink_metadata().is_ok()) {
             continue;
         }
         let mut published = Vec::new();
-        for ((_, file), path) in pending.into_iter().zip(&paths) {
+        for (file, path) in pending.into_iter().zip(&paths) {
             match file.persist_noclobber(path) {
                 Ok(_) => published.push(path),
                 Err(err) => {
@@ -105,19 +122,19 @@ fn write_new(directory: &Path, stem: &str, outputs: &[(&str, &[u8])]) -> Result<
 
 impl Request {
     pub(crate) async fn run(self) -> Result<Value> {
-        let data = read(&self.path, MAX_INPUT).await?;
-        let motion = mp::inspect(&data);
+        let mut source = Input::open(&self.path).await?;
+        let mut separate = match &self.video {
+            Some(path) => Some(Input::open(path).await?),
+            None => None,
+        };
+        let info = stream::inspect(&mut source.file).map_err(anyhow::Error::msg)?;
         if matches!(self.operation, Operation::Inspect) {
-            let identifier = if motion.is_none() {
-                apple::identifier(&data)
-            } else {
-                None
-            };
+            source.unchanged()?;
+            let id = info.identifier.filter(|_| info.motion.is_none());
             return Ok(json!({
-                "type":"motion", "embedded":motion.is_some(), "identifier":identifier,
-                "format":motion.as_ref().map(|m| m.format.as_str()).or(identifier.as_ref().map(|_| "apple")),
-                "hdr":mp::has_gain_map(&data),
-                "timestampUs":motion.as_ref().and_then(|m|m.timestamp_us),
+                "type":"motion", "embedded":info.motion.is_some(), "identifier":id,
+                "format":info.motion.as_ref().map(|m| m.format.as_str()).or(id.as_ref().map(|_| "apple")),
+                "hdr":info.gain_map, "timestampUs":info.timestamp_us,
             }));
         }
         let directory = self.directory.as_deref().context("Missing destination")?;
@@ -126,54 +143,49 @@ impl Request {
             .file_stem()
             .and_then(|s| s.to_str())
             .context("Missing file name")?;
-        let separate;
-        let extracted;
-        let (still, video, time) = match (motion, &self.video) {
-            (Some(m), None) => {
-                let video = data.get(m.video.clone()).context("Invalid movie range")?;
-                // Preview never rewrites a still, including HDR metadata.
-                if matches!(self.operation, Operation::Preview) {
-                    (
-                        data.get(..m.still_end).context("Invalid still range")?,
-                        video,
-                        m.timestamp_us,
-                    )
-                } else {
-                    extracted = mp::extract_still(&data, &m).map_err(anyhow::Error::msg)?;
-                    (extracted.as_slice(), video, m.timestamp_us)
-                }
-            }
-            (None, Some(path)) => {
-                separate = read(path, MAX_INPUT - data.len() as u64).await?;
-                if let (Some(a), Some(b)) = (apple::identifier(&data), apple::identifier(&separate))
-                {
+        let ext = info.still_extension.context("Unsupported still image")?;
+        let mime = match (&info.motion, separate.as_mut()) {
+            (Some(_), None) => info.video_mime,
+            (None, Some(input)) => {
+                let movie = stream::inspect(&mut input.file).map_err(anyhow::Error::msg)?;
+                ensure!(movie.still_extension.is_none(), "Expected a separate movie");
+                if let (Some(a), Some(b)) = (info.identifier, movie.identifier) {
                     ensure!(a == b, "Mismatched Live Photo identifiers");
                 }
-                (
-                    data.as_slice(),
-                    separate.as_slice(),
-                    apple::timestamp_us(&separate),
-                )
+                movie.video_mime
             }
             _ => return Err(anyhow!("Expected a Motion Photo or a still and movie")),
-        };
-        let ext = mp::still_extension(still).context("Unsupported still image")?;
-        let movie_ext = match mp::video_mime(video).context("Unsupported video")? {
-            "video/quicktime" => "mov",
-            _ => "mp4",
-        };
-        let paths = if matches!(self.operation, Operation::Preview) {
-            write_new(directory, "preview", &[(movie_ext, video)])?
+        }
+        .context("Unsupported video")?;
+        let movie_ext = if mime == "video/quicktime" {
+            "mov"
         } else {
-            let target = self.target.as_deref().context("Missing target")?;
-            if target == "apple" {
-                let (photo, clip) = apple::pair(still, video, time).map_err(anyhow::Error::msg)?;
-                write_new(directory, stem, &[(ext, &photo), ("mov", &clip)])?
-            } else {
-                let output = mp::pack(still, video, time, target).map_err(anyhow::Error::msg)?;
-                write_new(directory, stem, &[(ext, &output)])?
-            }
+            "mp4"
         };
+        let target = self.target.as_deref().unwrap_or_default();
+        let preview = matches!(self.operation, Operation::Preview);
+        let (name, extensions): (&str, &[&str]) = if preview {
+            ("preview", &[movie_ext])
+        } else if target == "apple" {
+            (stem, &[ext, "mov"])
+        } else {
+            (stem, &[ext])
+        };
+        let paths = write_new(directory, name, extensions, |pending| {
+            let video = separate.as_mut().map(|v| &mut v.file);
+            match pending {
+                [out] if preview => stream::preview(&mut source.file, video, out),
+                [photo, clip] => stream::pair(&mut source.file, video, None, photo, clip),
+                [out] => stream::pack(&mut source.file, video, None, target, out),
+                _ => unreachable!(),
+            }
+            .map_err(anyhow::Error::msg)?;
+            source.unchanged()?;
+            if let Some(file) = &separate {
+                file.unchanged()?;
+            }
+            Ok(())
+        })?;
         Ok(json!({"type":"motion","paths":paths}))
     }
 }
@@ -181,11 +193,17 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     #[test]
     fn collision_on_movie_renames_both_resources() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("photo.mov"), b"keep").unwrap();
-        let paths = write_new(tmp.path(), "photo", &[("jpg", b"one"), ("mov", b"two")]).unwrap();
+        let paths = write_new(tmp.path(), "photo", &["jpg", "mov"], |out| {
+            out[0].write_all(b"one")?;
+            out[1].write_all(b"two")?;
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(
             paths,
             ["photo (1).jpg", "photo (1).mov"].map(|s| tmp.path().join(s))
@@ -201,20 +219,38 @@ mod tests {
     #[test]
     fn android_gallery_suffix_survives_name_collision() {
         let tmp = tempfile::tempdir().unwrap();
-        let outputs: &[(&str, &[u8])] = &[("heic", b"payload")];
-        let a = write_new(tmp.path(), "photo", outputs).unwrap();
-        let b = write_new(tmp.path(), "photo_MP", outputs).unwrap();
+        let payload = |out: &mut [NamedTempFile]| Ok(out[0].write_all(b"payload")?);
+        let a = write_new(tmp.path(), "photo", &["heic"], payload).unwrap();
+        let b = write_new(tmp.path(), "photo_MP", &["heic"], payload).unwrap();
         assert_eq!(a[0], tmp.path().join("photo_MP.heic"));
         assert_eq!(b[0], tmp.path().join("photo (1)_MP.heic"));
     }
 
+    #[test]
+    fn abort_does_not_publish_a_partial_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let result = write_new(tmp.path(), "photo", &["jpg", "mov"], |out| {
+            out[0].write_all(b"partial")?;
+            Err(anyhow!("simulated I/O failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
     #[tokio::test]
-    async fn motion_input_is_bounded_and_local() {
+    async fn motion_input_is_local_and_has_no_size_gate() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("plain.jpg");
         std::fs::write(&file, b"abc").unwrap();
-        assert!(read(&file, 2).await.is_err());
-        assert!(read(Path::new("relative.jpg"), 100).await.is_err());
+        let handle = Input::open(&file).await.unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(193 * 1024 * 1024)
+            .unwrap();
+        assert!(handle.unchanged().is_err());
+        assert!(Input::open(Path::new("relative.jpg")).await.is_err());
         let op: Request =
             serde_json::from_value(json!({"operation":"inspect","path":file})).unwrap();
         let info = op.run().await.unwrap();

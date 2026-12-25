@@ -13,6 +13,8 @@ pub(crate) struct DeviceOptions {
     #[serde(default)]
     pub icon: Icon,
     pub identity: Option<FileIdentity>,
+    #[serde(rename = "motionTarget")]
+    pub motion_target: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -34,7 +36,43 @@ impl Default for Icon {
     }
 }
 
+// Wire profile identifiers are independent of the platform's model name.
+// Only the HTTPS info response includes a preference, never multicast.
+fn supported_target(value: &str) -> bool {
+    matches!(
+        value,
+        "google"
+            | "xiaomi"
+            | "samsung"
+            | "vivo"
+            | "apple"
+            | "oppo"
+            | "oneplus"
+            | "huawei"
+            | "honor"
+    )
+}
+
+pub(crate) fn motion_target(model: Option<&str>) -> Option<&str> {
+    let (prefix, target) = model?.strip_suffix(" EL3")?.split_once(" MP1/")?;
+    if !matches!(
+        prefix,
+        "EasyLink Desktop" | "EasyLink Phone" | "EasyLink Laptop" | "EasyLink Tablet"
+    ) {
+        return None;
+    }
+    supported_target(target).then_some(target)
+}
+
 impl Icon {
+    pub(crate) fn https_model(self, preference: Option<&str>) -> String {
+        let model = self.model();
+        match preference.filter(|name| supported_target(name)) {
+            Some(target) => format!("{model} MP1/{target} EL3"),
+            None => format!("{model} EL3"),
+        }
+    }
+
     pub fn mobile(self) -> bool {
         matches!(self, Self::Phone | Self::Tablet)
     }
@@ -62,7 +100,12 @@ impl Icon {
     pub fn from_peer(kind: Option<&DeviceType>, model: Option<&str>) -> Self {
         match (
             kind,
-            model.map(|m| m.trim_end_matches(" EL3").trim_end_matches(" EL2")),
+            model.map(|m| {
+                if motion_target(Some(m)).is_some() {
+                    return m.split_once(" MP1/").map_or(m, |(base, _)| base);
+                }
+                m.trim_end_matches(" EL3").trim_end_matches(" EL2")
+            }),
         ) {
             (Some(DeviceType::Mobile), Some("EasyLink Tablet")) => Self::Tablet,
             (Some(DeviceType::Mobile), _) => Self::Phone,
@@ -152,6 +195,34 @@ fn single_pem(text: &str, label: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_preferences_are_allowlisted_and_backwards_compatible() {
+        for icon in [Icon::Phone, Icon::Desktop, Icon::Tablet, Icon::Laptop] {
+            for name in [
+                "google", "xiaomi", "samsung", "vivo", "oppo", "oneplus", "apple", "huawei",
+                "honor",
+            ] {
+                let model = icon.https_model(Some(name));
+                assert_eq!(motion_target(Some(&model)), Some(name));
+                assert_eq!(Icon::from_peer(Some(&icon.kind()), Some(&model)), icon);
+                assert!(model.ends_with(" EL3"));
+            }
+            assert_eq!(
+                icon.https_model(Some("../bad")),
+                format!("{} EL3", icon.model())
+            );
+        }
+        for model in [
+            "EasyLink Tablet EL3",
+            "Unknown MP1/apple EL3",
+            "EasyLink Phone MP1/apple MP1/honor EL3",
+            "EasyLink Phone MP1/../../bad EL3",
+            "EasyLink Phone MP1/apple EL2",
+        ] {
+            assert_eq!(motion_target(Some(model)), None);
+        }
+    }
 
     #[test]
     fn icons_round_trip_without_extending_localsend_types() {

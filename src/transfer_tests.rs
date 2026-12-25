@@ -413,6 +413,22 @@ async fn on_demand_batch_mixes_direct_and_staged_files() -> Result<()> {
 #[tokio::test]
 #[ignore = "set EASYLINK_MOTION_FIXTURES to an external sample directory"]
 async fn original_motion_batch() -> Result<()> {
+    fn compare(original: &std::path::Path, received: &std::path::Path) -> Result<()> {
+        use std::{fs::File, io::Read};
+        let mut a = File::open(original)?;
+        let mut b = File::open(received)?;
+        let mut left = vec![0; 128 * 1024];
+        let mut right = vec![0; left.len()];
+        loop {
+            let n = a.read(&mut left)?;
+            if n == 0 {
+                anyhow::ensure!(b.read(&mut right)? == 0, "Unexpected trailing bytes");
+                return Ok(());
+            }
+            b.read_exact(&mut right[..n])?;
+            anyhow::ensure!(left[..n] == right[..n], "Received media differs");
+        }
+    }
     let source = PathBuf::from(std::env::var_os("EASYLINK_MOTION_FIXTURES").context("fixtures")?);
     let mut files = Vec::new();
     for entry in std::fs::read_dir(&source)? {
@@ -442,7 +458,7 @@ async fn original_motion_batch() -> Result<()> {
                     let path = PathBuf::from(event["path"].as_str().context("path")?);
                     let name = path.file_name().context("name")?;
                     assert!(saved.insert(name.to_owned()));
-                    assert!(std::fs::read(source.join(name))? == std::fs::read(path)?);
+                    compare(&source.join(name), &path)?;
                 }
                 _ => anyhow::bail!("unexpected transfer event"),
             }

@@ -71,7 +71,7 @@ pub(crate) async fn listen_with_options(
     let info = ClientInfo {
         alias: alias.clone(),
         device_type: Some(icon.kind()),
-        device_model: Some(format!("{} EL3", icon.model())),
+        device_model: Some(icon.https_model(device.motion_target.as_deref())),
         version: PROTOCOL_VERSION_V2.into(),
         token: identity.fingerprint.clone(),
     };
