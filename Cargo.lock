@@ -359,7 +359,7 @@ dependencies = [
 [[package]]
 name = "easylink-motionphoto"
 version = "0.12.9"
-source = "git+https://github.com/EasyLinkLabs/EasyLink-MotionPhoto.git?rev=ddf7c90cb67e97699f46edd362094a7471b0a26d#ddf7c90cb67e97699f46edd362094a7471b0a26d"
+source = "git+https://github.com/EasyLinkLabs/EasyLink-MotionPhoto.git?rev=741bb37227e6ff8d8c46d2c815b0dd1327eeb3e1#741bb37227e6ff8d8c46d2c815b0dd1327eeb3e1"
 dependencies = [
  "memchr",
  "roxmltree",

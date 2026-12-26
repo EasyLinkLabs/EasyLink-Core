@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-easylink-motionphoto = { git = "https://github.com/EasyLinkLabs/EasyLink-MotionPhoto.git", rev = "ddf7c90cb67e97699f46edd362094a7471b0a26d" }
+easylink-motionphoto = { git = "https://github.com/EasyLinkLabs/EasyLink-MotionPhoto.git", rev = "741bb37227e6ff8d8c46d2c815b0dd1327eeb3e1" }
 localsend = { path = ".transport", features = ["discovery"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
