@@ -212,9 +212,16 @@ pub(crate) async fn send_cancellable(
             ensure!(bytes <= i64::MAX as u64, "所选文件过大");
             selections.push(selection);
         }
-        let hash = Progress::new(&events, "hash", None, selections.len(), bytes);
+        // Streamed files are hashed during upload. Keep the original batch
+        // indices, but only count bytes that will pass through hash_selection.
+        let check_bytes = selections
+            .iter()
+            .filter(|(dto, _)| !crate::streaming::streamed(dto))
+            .map(|(dto, _)| dto.size)
+            .sum();
+        let hash = Progress::new(&events, "hash", None, selections.len(), check_bytes);
         for (index, (dto, file)) in selections.iter_mut().enumerate() {
-            if dto.id.starts_with("el3-") {
+            if crate::streaming::streamed(dto) {
                 continue;
             }
             let report = hash.file(index, &dto.file_name, dto.size);

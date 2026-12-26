@@ -286,6 +286,56 @@ async fn oversized_offer_declined_before_any_bytes_are_uploaded() -> Result<()> 
 }
 
 #[tokio::test]
+async fn mixed_batch_checks_only_non_streamed_bytes_before_waiting() -> Result<()> {
+    let src = tempfile::tempdir()?;
+    let large = src.path().join("movie.mp4");
+    let small = src.path().join("photo.jpg");
+    let threshold = crate::streaming::MIN_SIZE;
+    let photo = vec![7; 65_537];
+    std::fs::File::create(&large)?.set_len(threshold)?;
+    std::fs::write(&small, &photo)?;
+    let total = threshold as usize + photo.len();
+
+    for streaming in [true, false] {
+        let dst = tempfile::tempdir()?;
+        let mut inbox = Inbox::start().await?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let send = inbox.send_mode(
+            vec![large.clone(), small.clone()],
+            tx,
+            CancellationToken::new(),
+            streaming,
+        );
+        let offer = inbox.next().await?;
+        assert_eq!(offer["type"], "offer");
+        let mut before = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            before.push(event);
+        }
+        assert_eq!(before.pop().unwrap()["type"], "waiting");
+        phases(&before, "hash", if streaming { photo.len() } else { total });
+        if streaming {
+            assert!(before
+                .iter()
+                .all(|e| e["index"] == 1 && e["name"] == "photo.jpg"));
+        }
+        inbox
+            .commands
+            .send(json!({"action":"accept","id":offer["id"],"directory":dst.path()}))?;
+        timeout(WAIT, send).await???;
+        let mut outgoing = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            outgoing.push(event);
+        }
+        phases(&outgoing, "send", total);
+        assert_eq!(std::fs::read(dst.path().join("photo.jpg"))?, photo);
+        assert_eq!(dst.path().join("movie.mp4").metadata()?.len(), threshold);
+        inbox.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn streamed_without_checkpoints_skips_prehash() -> Result<()> {
     let src = tempfile::tempdir()?;
     let dst = tempfile::tempdir()?;
