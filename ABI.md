@@ -84,9 +84,11 @@
 
 | operation | 输入 | motion 事件 |
 | --- | --- | --- |
-| inspect | path | embedded、identifier、format、timestampUs、hdr |
+| inspect | path | embedded、identifier、format、timestampUs、hdr、still、movie、directTargets、audio、audioCodec、audioRate |
 | preview | path、可选的配对视频 video、临时目录 directory | paths 包含一段未转码的视频 |
 | export | path、可选的配对视频 video、directory、target | paths 包含新的单文件或照片与 MOV |
+
+inspect 的 directTargets 仅包含经元数据和视频位置校验、可以直接保留的目标。format 仅说明识别出的容器。audio 为 none、unknown、compatible 或 nonstandard，兼容性提示不会触发转码。导出相同格式时重新校验原件，符合条件的文件原样复制到新文件。荣耀 JPEG 使用 Google 格式，旧机型可选择华为格式。
 
 target 支持 google、xiaomi、samsung、vivo、oppo、oneplus、huawei、honor、apple。配对标识互相冲突时拒绝转换。目录必须已存在。发生重名时，配对文件统一使用新后缀，已有文件不会被覆盖。客户端不会把本地路径、配对标识或预览文件附加到网络协议中。
 

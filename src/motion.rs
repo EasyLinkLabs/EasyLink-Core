@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     fs::File,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -47,6 +48,15 @@ impl Input {
             len: meta.len(),
             modified: meta.modified().ok(),
         })
+    }
+
+    // Use the validated handle, even for an Android content descriptor.
+    // Bound the copy to the inspected length and keep no-clobber publication.
+    fn copy_to(&mut self, output: &mut NamedTempFile) -> Result<()> {
+        self.file.rewind()?;
+        let bytes = std::io::copy(&mut self.file.by_ref().take(self.len), output)?;
+        ensure!(bytes == self.len, "Incomplete media copy");
+        Ok(())
     }
 
     fn unchanged(&self) -> Result<()> {
@@ -135,6 +145,9 @@ impl Request {
                 "type":"motion", "embedded":info.motion.is_some(), "identifier":id,
                 "format":info.motion.as_ref().map(|m| m.format.as_str()).or(id.as_ref().map(|_| "apple")),
                 "hdr":info.gain_map, "timestampUs":info.timestamp_us,
+                "still":info.still_extension, "movie":info.video_mime,
+                "directTargets":info.motion.as_ref().map(|m| m.direct_targets).unwrap_or_default(),
+                "audio":info.audio.status, "audioCodec":info.audio.codec, "audioRate":info.audio.sample_rate,
             }));
         }
         let directory = self.directory.as_deref().context("Missing destination")?;
@@ -144,6 +157,7 @@ impl Request {
             .and_then(|s| s.to_str())
             .context("Missing file name")?;
         let ext = info.still_extension.context("Unsupported still image")?;
+        let mut intact_pair = false;
         let mime = match (&info.motion, separate.as_mut()) {
             (Some(_), None) => info.video_mime,
             (None, Some(input)) => {
@@ -151,6 +165,9 @@ impl Request {
                 ensure!(movie.still_extension.is_none(), "Expected a separate movie");
                 if let (Some(a), Some(b)) = (info.identifier, movie.identifier) {
                     ensure!(a == b, "Mismatched Live Photo identifiers");
+                    intact_pair = movie.timestamp_us.is_some()
+                        && movie.video_mime == Some("video/quicktime")
+                        && ext != "avif";
                 }
                 movie.video_mime
             }
@@ -172,9 +189,19 @@ impl Request {
             (stem, &[ext])
         };
         let paths = write_new(directory, name, extensions, |pending| {
+            let direct = info
+                .motion
+                .as_ref()
+                .is_some_and(|m| m.direct_targets.contains(&target));
             let video = separate.as_mut().map(|v| &mut v.file);
             match pending {
                 [out] if preview => stream::preview(&mut source.file, video, out),
+                [out] if direct => source.copy_to(out).map_err(|e| e.to_string()),
+                [photo, clip] if intact_pair => {
+                    source.copy_to(photo)?;
+                    separate.as_mut().context("Missing video")?.copy_to(clip)?;
+                    Ok(())
+                }
                 [photo, clip] => stream::pair(&mut source.file, video, None, photo, clip),
                 [out] => stream::pack(&mut source.file, video, None, target, out),
                 _ => unreachable!(),
@@ -235,6 +262,26 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn direct_export_rewinds_and_preserves_opaque_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("opaque.jpg");
+        let bytes = b"camera-specific bytes";
+        std::fs::write(&path, bytes).unwrap();
+        let mut source = Input::open(&path).await.unwrap();
+        source.file.seek(std::io::SeekFrom::End(0)).unwrap();
+        let mut out = NamedTempFile::new_in(tmp.path()).unwrap();
+        source.copy_to(&mut out).unwrap();
+        assert_eq!(std::fs::read(out.path()).unwrap(), bytes);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(1)
+            .unwrap();
+        assert!(source.copy_to(&mut out).is_err());
     }
 
     #[tokio::test]
